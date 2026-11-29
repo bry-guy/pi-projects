@@ -316,14 +316,18 @@ export default function (pi: ExtensionAPI) {
 		},
 		async attach(arg, ctx) {
 			if (current) throw new Error(`This session is already in ${current.name}.`);
-			const p = arg ? getProject(arg) : (linkedProject(ctx) ?? (await pick(ctx, "active", "Move this session into")));
+			let p = arg ? getProject(arg) : linkedProject(ctx);
+			// A guessed project is confirmed; declining picks another.
+			if (p && !arg && !(await ctx.ui.confirm("Attach session", `This session came from ${p.name}. Move it back there?`))) p = undefined;
+			if (!p && !arg) p = await pick(ctx, "active", "Move this session into");
 			if (!p) return;
 			assertActive(p);
 			const file = ctx.sessionManager.getSessionFile();
-			if (!file) throw new Error("This session has no file to move.");
+			const header = ctx.sessionManager.getHeader();
+			if (!file || !header) throw new Error("This session has no file to move.");
 			// pi writes a session file only after the first message; write the header so it moves too.
-			if (!existsSync(file)) writeFileSync(file, `${JSON.stringify(ctx.sessionManager.getHeader())}\n`);
-			const to = attachSession(file, ctx.sessionManager.getHeader(), p);
+			if (!existsSync(file)) writeFileSync(file, `${JSON.stringify(header)}\n`);
+			const to = attachSession(file, { ...header }, p);
 			const msg = `Moved this session into ${p.name}`;
 			// The command ctx is stale after a switch; use the one pi hands to withSession.
 			await ctx.switchSession(to, { withSession: async (c) => c.ui.notify(msg, "info") });
