@@ -10,6 +10,7 @@ import {
 import {
 	addWorktree,
 	assertActive,
+	attachSession,
 	cloneMissing,
 	cloneRepo,
 	createProject,
@@ -138,10 +139,24 @@ export default function (pi: ExtensionAPI) {
 		return current;
 	};
 
+	// The project a session was last linked to. A session copied out of its project (pi forks one resumed by id from
+	// another folder) keeps this entry but no longer runs in the project.
+	const linkedProject = (ctx: ExtensionContext): Project | undefined => {
+		const last = ctx.sessionManager
+			.getEntries()
+			.filter((e: any) => e.type === "custom" && e.customType === ENTRY)
+			.at(-1) as any;
+		return listProjects().find((p) => p.id === last?.data?.projectId && p.state === "active");
+	};
+
 	pi.on("session_start", (_event, ctx) => {
 		ui = ctx.ui;
 		refresh(ctx, { roleFetch: true });
-		if (!current) return;
+		if (!current) {
+			const linked = linkedProject(ctx);
+			if (linked) ctx.ui.notify(`This session came from project ${linked.name}. /project attach moves it back.`, "info");
+			return;
+		}
 		if (role?.notice) ctx.ui.notify(role.notice, "warning");
 		if (isStateRepo()) {
 			// Pull other machines' memory and repo list without delaying the start; reload when it lands.
@@ -298,6 +313,20 @@ export default function (pi: ExtensionAPI) {
 			// The command ctx is stale after a switch; use the one pi hands to withSession.
 			if (target) await ctx.switchSession(target, { withSession: async (c) => c.ui.notify(msg, "info") });
 			else ctx.ui.notify(msg, "info");
+		},
+		async attach(arg, ctx) {
+			if (current) throw new Error(`This session is already in ${current.name}.`);
+			const p = arg ? getProject(arg) : (linkedProject(ctx) ?? (await pick(ctx, "active", "Move this session into")));
+			if (!p) return;
+			assertActive(p);
+			const file = ctx.sessionManager.getSessionFile();
+			if (!file) throw new Error("This session has no file to move.");
+			// pi writes a session file only after the first message; write the header so it moves too.
+			if (!existsSync(file)) writeFileSync(file, `${JSON.stringify(ctx.sessionManager.getHeader())}\n`);
+			const to = attachSession(file, ctx.sessionManager.getHeader(), p);
+			const msg = `Moved this session into ${p.name}`;
+			// The command ctx is stale after a switch; use the one pi hands to withSession.
+			await ctx.switchSession(to, { withSession: async (c) => c.ui.notify(msg, "info") });
 		},
 		async memory(arg, ctx) {
 			const p = await target(arg, ctx);

@@ -208,3 +208,17 @@ test("server sessions merge into a project's list by time, without duplicates, a
 	assert.deepEqual(await ids({ list: () => new Promise((resolve) => setTimeout(() => resolve(theirs), 500)) }, 20), localOnly, "the list is slow");
 	assert.ok(Date.now() - started < 400, "a slow list is not waited for");
 });
+
+test("attach moves a session copied out of its project back in, keeping its entries and parent", () => {
+	const p = s.createProject("a");
+	const original = writeSession(p.path, "s1");
+	const copy = writeSession("/tmp/elsewhere", "s2", original);
+	const header = JSON.parse(readFileSync(copy, "utf8").split("\n")[0]);
+	const to = s.attachSession(copy, header, p);
+	assert.equal(existsSync(copy), false);
+	const [first, ...rest] = readFileSync(to, "utf8").split("\n");
+	assert.equal(JSON.parse(first).cwd, p.path);
+	assert.equal(JSON.parse(first).parentSession, original);
+	assert.equal(rest[0], '{"type":"message","id":"m1"}');
+	assert.deepEqual(s.projectSessions(p).map((x) => x.header.id).sort(), ["s1", "s2"]);
+});

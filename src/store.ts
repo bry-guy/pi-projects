@@ -285,6 +285,13 @@ export function sessionInfo(file: string): { title: string; roleRun: boolean } {
 	return { title: name ?? first ?? basename(file), roleRun };
 }
 
+/** Move a session into a project: its header cwd becomes the project root, so pi files and opens it there. */
+export function attachSession(file: string, header: SessionFile["header"], p: Project): string {
+	const to = join(sessionDirFor(p.path), basename(file));
+	rewriteHeader(file, to, { ...header, cwd: p.path });
+	return to;
+}
+
 function rewriteHeader(from: string, to: string, header: SessionFile["header"]): void {
 	const text = readFileSync(from, "utf8");
 	const i = text.indexOf("\n");
