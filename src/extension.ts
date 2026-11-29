@@ -327,7 +327,7 @@ export default function (pi: ExtensionAPI) {
 			if (!file || !header) throw new Error("This session has no file to move.");
 			// pi writes a session file only after the first message; write the header so it moves too.
 			if (!existsSync(file)) writeFileSync(file, `${JSON.stringify(header)}\n`);
-			const to = attachSession(file, header, p);
+			const to = attachSession(file, { ...header }, p);
 			const msg = `Moved this session into ${p.name}`;
 			// The command ctx is stale after a switch; use the one pi hands to withSession.
 			await ctx.switchSession(to, { withSession: async (c) => c.ui.notify(msg, "info") });
