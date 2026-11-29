@@ -19,6 +19,9 @@ pi install /path/to/pi-projects   # or: pi -e /path/to/pi-projects
   not on this machine (made on another machine or in pi-web), marked `(on <device>)`; picking one opens it here as
   `/sync open` does. If the server does not answer within 2 seconds, the list shows this machine's sessions only.
 - `/project new|name|memory|repos|share|archive|restore|delete|list|doctor`
+- `/project attach [name]`: move the current session into a project (its folder becomes the project root). A
+  session copied out of its project (pi forks a session resumed by id from another folder) says so at start;
+  `/project attach` with no name moves it back.
 - Tools for the agent: `project_clone`, `project_worktree`, `project_remember`.
 
 Projects live in `$PI_PROJECTS_DIR`, which defaults to `~/.pi/agent/pi-projects/<name>/`. Each one holds `project.json`, `memory.md`, `repos/`, `worktrees/` and `artifacts/`.
