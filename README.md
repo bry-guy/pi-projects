@@ -21,7 +21,7 @@ pi install /path/to/pi-projects   # or: pi -e /path/to/pi-projects
 - `/project new|name|memory|repos|share|archive|restore|delete|list|doctor`
 - `/project attach [name]`: move the current session into a project (its folder becomes the project root). A
   session copied out of its project (pi forks a session resumed by id from another folder) says so at start;
-  `/project attach` with no name moves it back.
+  `/project attach` with no name asks to move it back there (no picks another project).
 - Tools for the agent: `project_clone`, `project_worktree`, `project_remember`.
 
 Projects live in `$PI_PROJECTS_DIR`, which defaults to `~/.pi/agent/pi-projects/<name>/`. Each one holds `project.json`, `memory.md`, `repos/`, `worktrees/` and `artifacts/`.
