@@ -13,6 +13,11 @@ beforeEach(() => {
 	delete process.env.PI_PROJECTS_DIR;
 });
 
+/** Git env that clones `url` from the local `origin`, so tests can use a URL another machine could clone. */
+function insteadOf(origin: string, url: string): Record<string, string> {
+	return { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${origin}.insteadOf`, GIT_CONFIG_VALUE_0: url };
+}
+
 function writeSession(cwd: string, id: string, parentSession?: string): string {
 	const dir = s.sessionDirFor(cwd);
 	mkdirSync(dir, { recursive: true });
@@ -122,7 +127,7 @@ test("an adopted clone records the origin branch it follows, not its local branc
 	execFileSync("git", ["-C", origin, "init", "-q", "-b", "master"]);
 	execFileSync("git", ["-C", origin, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "init"]);
 	const dest = join(p.path, "repos", "code");
-	execFileSync("git", ["clone", "-q", origin, dest]);
+	execFileSync("git", ["clone", "-q", "https://example.test/code", dest], { env: { ...process.env, ...insteadOf(origin, "https://example.test/code") } });
 	execFileSync("git", ["-C", dest, "checkout", "-q", "-b", "fork-main", "--track", "origin/master"]);
 	assert.equal(s.recordExistingRepos(p), 1);
 	assert.equal(s.loadProject(p.path).repos?.[0].branch, "master");
@@ -133,9 +138,14 @@ test("clone records repos; missing repos are listed; remove forgets", () => {
 	execFileSync("git", ["init", "-q", "-b", "main", src]);
 	execFileSync("git", ["-C", src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
 	const p = s.createProject("multi");
-	s.cloneRepo(p, src, "code");
+	Object.assign(process.env, insteadOf(src, "https://example.test/code"));
+	try {
+		s.cloneRepo(p, "https://example.test/code", "code");
+	} finally {
+		for (const k of Object.keys(insteadOf(src, ""))) delete process.env[k];
+	}
 	const saved = s.loadProject(p.path);
-	assert.deepEqual(saved.repos, [{ name: "code", url: src, branch: "main" }]);
+	assert.deepEqual(saved.repos, [{ name: "code", url: "https://example.test/code", branch: "main" }]);
 	assert.equal(s.missingRepos(saved).length, 0);
 	s.removeRepo(saved, "code");
 	assert.equal(existsSync(join(p.path, "repos", "code")), false);
@@ -221,4 +231,17 @@ test("attach moves a session copied out of its project back in, keeping its entr
 	assert.equal(JSON.parse(first).parentSession, original);
 	assert.equal(rest[0], '{"type":"message","id":"m1"}');
 	assert.deepEqual(s.projectSessions(p).map((x) => x.header.id).sort(), ["s1", "s2"]);
+});
+
+test("a repo cloned from a path on this machine stays local: not shared, never cloned elsewhere", () => {
+	const src = mkdtempSync(join(tmpdir(), "local-"));
+	execFileSync("git", ["init", "-q", "-b", "main", src]);
+	execFileSync("git", ["-C", src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+	const p = s.createProject("local");
+	s.cloneRepo(p, src, "probe");
+	execFileSync("git", ["clone", "-q", src, join(p.path, "repos", "probe2")]);
+	assert.equal(s.recordExistingRepos(p), 0);
+	assert.deepEqual(s.loadProject(p.path).repos ?? [], []);
+	const listed = { ...s.loadProject(p.path), repos: [{ name: "gone", url: "/Users/someone/gone.git" }] };
+	assert.deepEqual(s.missingRepos(listed), [], "an old local entry is not cloned on another machine");
 });
