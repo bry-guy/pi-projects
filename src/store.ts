@@ -398,7 +398,11 @@ function remoteBranch(dir: string): string | undefined {
 	}
 }
 
+/** A clone source that is a path on this machine (a local test origin, say): no other machine can clone it. */
+export const isLocalUrl = (url: string): boolean => /^(\/|~|\.\.?\/|file:)/.test(url);
+
 function addRepoRef(p: Project, ref: RepoRef): void {
+	if (isLocalUrl(ref.url)) return; // stays a repo of this machine only; sharing it would fail to clone everywhere else
 	const fresh = loadProject(p.path);
 	fresh.repos = [...(fresh.repos ?? []).filter((r) => r.name !== ref.name), ref];
 	saveProject(fresh);
@@ -417,6 +421,7 @@ export function recordExistingRepos(p: Project): number {
 		} catch {
 			continue; // no remote: cannot be re-cloned elsewhere
 		}
+		if (isLocalUrl(url)) continue;
 		addRepoRef(p, { name, url, branch: remoteBranch(join(p.path, "repos", name)) });
 		added++;
 	}
@@ -425,7 +430,7 @@ export function recordExistingRepos(p: Project): number {
 
 /** Repos listed in project.json but not cloned here. */
 export function missingRepos(p: Project): RepoRef[] {
-	return (p.repos ?? []).filter((r) => !existsSync(join(p.path, "repos", r.name)));
+	return (p.repos ?? []).filter((r) => !isLocalUrl(r.url) && !existsSync(join(p.path, "repos", r.name)));
 }
 
 /** Clone one listed repo without blocking the caller. */
