@@ -184,7 +184,7 @@ $PI_PROJECTS_DIR/            # one git repo: the state repo
   (today only `repository`, `api.go:550-563`; pi-web filters client-side).
   The server is single-user and unauthenticated (`api.go:41-68`), so the
   list is global; fine while pi-sync stays private to the cluster/tailnet.
-- W7 pi-ez-web home lists projects from S6 (it already has
+- W7 pi-web home lists projects from S6 (it already has
   `PI_SYNC_SERVER_URL`, `deploy/k8s/web/deployment.yaml:185-189`) merged with
   workers (awake/asleep). The front end caches each worker's last Project
   menu response opaquely (no interpretation) and shows it at once, marked
