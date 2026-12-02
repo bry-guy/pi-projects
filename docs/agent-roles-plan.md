@@ -30,7 +30,7 @@ multi-arch (Mac arm64, k3s amd64). Each is built separately; the few shared tool
 
 `pi-web-worker` is the thin default for self-hosters (they don't use Gondolin); anyone can build their own image
 `FROM` it. It replaces pi-mounts' hand-built Alpine `pi-worker` image and the musl mise workaround. Today all
-of pi-web runs one Debian image (`ghcr.io/bry-guy/pi-ez-web`), which `pi-web-worker` and `pi-web` replace in Phase 2.
+of pi-web runs one Debian image (`ghcr.io/bry-guy/pi-web`), which the `pi-web-worker` and `pi-web` images above replace in Phase 2.
 
 ## Phase 1 remaining (2026-11-07)
 
@@ -55,7 +55,7 @@ of pi-web runs one Debian image (`ghcr.io/bry-guy/pi-ez-web`), which `pi-web-wor
 ## Phase 1 status (2026-11-02)
 
 Built on the Mac. Repos: pi-projects (roles, signed grants, `role_agent`), pi-mounts (new, Gondolin sandbox),
-pi-secret-broker (renamed from pi-ez-secret-broker, rebuilt), pi-background (stall guard, `start()` API), pi-sync
+pi-secret-broker (renamed from the old secret broker, rebuilt), pi-background (stall guard, `start()` API), pi-sync
 (host git without hooks/fsmonitor). Role files: pi-web `pi-web-developer`, infra `infra-developer` (branch
 `agent/role-file`, waiting on Bryan's merge).
 
@@ -202,12 +202,12 @@ M0-M6. M1, M3, M4 and M5 need a laptop session. M2 can be built anywhere.
   - the session is listed and the result returned;
   - stop and continue work.
 
-### M5: Secret broker on the Mac (from pi-ez-secret-broker)
+### M5: Secret broker on the Mac (from the old secret broker)
 - HTTP secrets need no broker: Gondolin injects them per host as placeholders (M1(g)), which covers the first role's `GH_TOKEN`.
 - The broker covers the role yaml's `broker:` actions for non-HTTP credentials. It runs on the host, holds the secret,
   and the VM only sends a request. First actions: what `infra-developer` needs (`tofu plan`, then k3s if M1(i) fails).
   Later: S3 signing, read-only Postgres.
-- pi-ez-secret-broker v0.2.0 brokers only bearer-token HTTP and Proxmox; port it into pi-mounts or keep it a separate
+- The old secret broker (v0.2.0) brokers only bearer-token HTTP and Proxmox; port it into pi-mounts or keep it a separate
   package (decide when starting M5).
 - Verify:
   - a declared `auto` action runs, and the guest never sees the secret;
@@ -245,7 +245,7 @@ Workers get access tokens only; web holds the refresh token. OpenShell's gateway
 
 ### W4: Images
 Build `pi-web-worker` and `pi-web` (see Images), multi-arch, and move workers, the front end and workspaced off
-`pi-ez-web`. Settle with W1: OpenShell sandboxes would run `pi-web-worker`.
+the current Debian `pi-web` image. Settle with W1: OpenShell sandboxes would run `pi-web-worker`.
 
 ### W1 background: OpenShell notes
 Agent Sandbox CRDs on k3s, a GitHub provider with per-repo `git-receive-pack`, and an Anthropic OAuth provider with refresh.

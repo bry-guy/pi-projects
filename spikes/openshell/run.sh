@@ -9,7 +9,7 @@ OS_VERSION="${OS_VERSION:-v0.1.7}"            # OpenShell release (CLI + chart)
 SANDBOX_CRD_VERSION="${SANDBOX_CRD_VERSION:-v1.0.10}"  # kubernetes-sigs/agent-sandbox
 CTX="${KUBECTL_CONTEXT:-infra-k3s-admin}"
 NS=openshell
-IMAGE="${IMAGE:?set IMAGE=ghcr.io/bry-guy/pi-ez-web:sha-<commit> (a current worker build)}"
+IMAGE="${IMAGE:?set IMAGE=ghcr.io/bry-guy/pi-web:sha-<commit> (a current worker build)}"
 OS="$PWD/bin/openshell"
 k() { kubectl --context "$CTX" "$@"; }
 os() { "$OS" "$@"; }
@@ -123,7 +123,7 @@ step_t3() {   # pi-web worker as a sandbox: our image, our disk at /data, expose
   local t0=$SECONDS
   # The default policy hides /app and the mount defaults to read-only; OpenShell also resets HOME to /sandbox.
   os sandbox create --name worker-spike --from "$IMAGE" --policy worker-policy.yaml --expose 3141 --detach --no-tty \
-    --env PORT=3141 --env PI_WEB_MODE=real --env HOST=127.0.0.1 --env HOME=/data/pi-ez-operator-home \
+    --env PORT=3141 --env PI_WEB_MODE=real --env HOST=127.0.0.1 --env HOME=/data/home \
     --driver-config-json '{"kubernetes":{"volumes":[{"name":"data","persistent_volume_claim":{"claim_name":"ws-spike","read_only":false}}],"containers":{"agent":{"volume_mounts":[{"name":"data","mount_path":"/data","read_only":false}]}}}}' \
     -- node /app/server/index.js
   health && pass "T3 /api/health via the gateway, $((SECONDS - t0))s after create (today's workers wake in ~5-6s)" || fail "T3 health"
