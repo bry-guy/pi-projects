@@ -50,6 +50,8 @@ export const bg = (): BgApi | undefined => (globalThis as any)[Symbol.for("pi-ba
 export interface HostRunner {
 	/** True when run() takes `followUp`. Missing in hosts from before follow-ups, which would start a new run instead. */
 	followUps?: boolean;
+	/** Optional filter: when present and returning false, role_agent falls back to pi-background (e.g. v1 roles). */
+	handles?: (project: { id: string; name: string; path: string }, role: string) => boolean;
 	run(o: {
 		/** Project name */
 		project: string;
@@ -69,10 +71,13 @@ export interface HostRunner {
 	}): Promise<WaitResult>;
 }
 
-/** Who runs a role: the host's runner when it offers one (pi-background is then never used), else pi-background. */
-export function runner(): { host: HostRunner; start?: undefined } | { host?: undefined; start: BgApi["start"] } | undefined {
+/** Who runs a role: the host's runner when it handles this role (pi-background is then never used), else pi-background. */
+export function runner(
+	project?: { id: string; name: string; path: string },
+	role?: string,
+): { host: HostRunner; start?: undefined } | { host?: undefined; start: BgApi["start"] } | undefined {
 	const host: HostRunner | undefined = (globalThis as any)[Symbol.for("pi-role-runner.v1")];
-	if (host) return { host };
+	if (host && (!host.handles || !project || !role || host.handles(project, role))) return { host };
 	const api = bg();
 	return api?.start ? { start: (o) => api.start(o) } : undefined;
 }
