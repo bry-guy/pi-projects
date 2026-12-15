@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { agentDir, type Project, ROLE_RUN_PREFIX, SAFE_GIT } from "./store.ts";
+import { trustedGrantsV2 } from "./grants-v2.ts";
 
 const NAMESPACE = "pi-roles";
 const PRINCIPAL = "pi-roles";
@@ -17,6 +18,8 @@ const ROLE_ID = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
 
 export interface Role {
 	description?: string;
+	/** v2 roles: permission names defined in ~/.config/pi-permissions/*.yaml */
+	wants?: string[];
 	/** Hostnames the sandbox may reach, on top of the default tooling hosts */
 	egress?: string[];
 	/** Secrets injected as placeholders, only for the listed hosts */
@@ -229,6 +232,8 @@ export function loadRole(project: Project, roleId: string, { fetch = true } = {}
 export interface SessionRole {
 	/** The project's signed grant, if any */
 	grant?: ProjectGrant;
+	/** Roles granted via v2 grants (pi-grants.json) for this project */
+	v2Roles?: string[];
 	/** Role this session runs as (PI_ROLE or the grant's default) */
 	roleId?: string;
 	role?: Role;
@@ -244,10 +249,12 @@ export interface SessionRole {
 export function sessionRole(project: Project, env: NodeJS.ProcessEnv = process.env, opts = { fetch: true }): SessionRole {
 	const { grants, problem } = trustedGrants();
 	const grant = grants.projects[project.id];
+	const v2 = trustedGrantsV2().grants.projects[project.id];
+	const v2Roles = v2 ? Object.keys(v2.roles) : undefined;
 	const requested = env.PI_ROLE;
 	// Tampered grants fail closed into the sandbox.
 	const status = grantsStatus(readGrants(), problem);
-	const out: SessionRole = { grant, sandbox: !!requested || !!grant?.sandbox || status === "tampered", problem, notice: grantsNotice(status) };
+	const out: SessionRole = { grant, v2Roles, sandbox: !!requested || !!grant?.sandbox || status === "tampered", problem, notice: grantsNotice(status) };
 	const roleId = requested || grant?.default;
 	if (!roleId) return out;
 	if (!grant?.roles.includes(roleId)) return { ...out, problem: problem ?? `role ${roleId} is not granted to ${project.name}` };
@@ -284,11 +291,12 @@ export function roleLines(r: SessionRole | undefined, describe: (roleId: string)
 		);
 	}
 	if (r.roleId) out.push(`Role: ${r.roleId}${r.role?.description ? ` (${r.role.description})` : ""}.`);
-	if (!r.sandbox && r.grant?.roles.length) {
+	const allGranted = [...new Set([...(r.grant?.roles ?? []), ...(r.v2Roles ?? [])])];
+	if (!r.sandbox && allGranted.length) {
 		out.push(
 			"",
 			"Granted roles (role_agent):",
-			...r.grant.roles.map((id) => {
+			...allGranted.map((id) => {
 				const d = describe(id);
 				return `- ${id}${d ? `: ${d}` : ""}`;
 			}),
@@ -296,7 +304,7 @@ export function roleLines(r: SessionRole | undefined, describe: (roleId: string)
 			"Do the work yourself when it needs access no role has.",
 		);
 	} else {
-		const others = (r.grant?.roles ?? []).filter((x) => x !== r.roleId);
+		const others = allGranted.filter((x) => x !== r.roleId);
 		if (others.length) out.push(`Granted roles you can delegate to with role_agent: ${others.join(", ")}.`);
 	}
 	if (r.role?.broker && Object.keys(r.role.broker).length) {

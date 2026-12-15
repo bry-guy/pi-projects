@@ -55,13 +55,14 @@ import {
 	validateRoleId,
 	writeTrustAnchor,
 } from "./roles.ts";
+import * as grantsV2 from "./grants-v2.ts";
 import * as roles from "./roles.ts";
 import { registerRoleAgent } from "./role-agent.ts";
 import * as store from "./store.ts";
 
 /** For pi-mounts and pi-secret-broker, which run in the same pi process. */
 const API = Symbol.for("pi-projects.v1");
-(globalThis as any)[API] = { ...store, ...roles };
+(globalThis as any)[API] = { ...store, ...roles, ...grantsV2 };
 
 const ENTRY = "pi-project";
 const STATUS = "pi-project";
@@ -421,17 +422,38 @@ export default function (pi: ExtensionAPI) {
 		},
 		async grant(arg, ctx) {
 			const p = requireProject();
-			const [id, ...flags] = arg.split(/\s+/).filter(Boolean);
-			if (!id) throw new Error("Usage: /project grant <repo>/<role> [--default]");
+			const [id, ...rest] = arg.split(/\s+/).filter(Boolean);
+			if (!id) throw new Error("Usage: /project grant <repo>/<role> [--default | <perm>...]");
 			validateRoleId(id);
-			loadRole(p, id); // must exist on origin
+			const roleDef = loadRole(p, id); // must exist on origin
+			if (Array.isArray(roleDef.wants)) {
+				if (process.env.PI_ROLE) throw new Error("Role runs can't change grants.");
+				if (!(await ensureTrustAnchor(ctx))) return;
+				const catalog = grantsV2.loadPermissions();
+				const chosen = rest.filter((f) => !f.startsWith("--"));
+				const permNames = chosen.length ? chosen : roleDef.wants;
+				const pinned = permNames.map((name) => {
+					const def = catalog.get(name);
+					if (!def) throw new Error(`Unknown permission "${name}" (not found in ${grantsV2.permissionsDir()})`);
+					return grantsV2.pinPermission(def);
+				});
+				const g2 = grantsV2.readGrantsV2();
+				const cur = g2.projects[p.id] ?? { name: p.name, roles: {} };
+				cur.name = p.name;
+				cur.roles[id] = pinned;
+				g2.projects[p.id] = cur;
+				grantsV2.saveSignedGrantsV2(g2);
+				refresh(ctx);
+				ctx.ui.notify(`Granted v2 ${id} to ${p.name}: ${permNames.join(", ") || "(none)"}`, "info");
+				return;
+			}
 			const g = await editableGrants(ctx);
 			if (!g) return;
 			const cur = g.projects[p.id] ?? { name: p.name, roles: [] };
 			cur.name = p.name;
 			if (!cur.roles.includes(id)) cur.roles.push(id);
 			// The first role is the default: a sandboxed project with no default role runs with no grants at all.
-			if (flags.includes("--default") || !cur.default) cur.default = id;
+			if (rest.includes("--default") || !cur.default) cur.default = id;
 			g.projects[p.id] = cur;
 			saveSignedGrants(g);
 			refresh(ctx);
@@ -465,10 +487,49 @@ export default function (pi: ExtensionAPI) {
 		async sign(_arg, ctx) {
 			const g = await editableGrants(ctx, { reviewed: true });
 			if (!g) return;
-			const lines = Object.values(g.projects).map((x) => `${x.name}: ${x.roles.join(", ") || "no roles"}${x.default ? ` (default ${x.default})` : ""}${x.sandbox ? ", sandbox on" : ""}`);
-			for (const [id, src] of Object.entries(g.sources)) lines.push(`${id} sources: ${Object.entries(src).map(([k, v]) => `${k}=${v.startsWith("value:") ? v : v.split(":")[0]}`).join(", ")}`);
-			if (!(await ctx.ui.confirm("Sign role grants", `${lines.join("\n")}\n\nSign this file?`))) return;
-			saveSignedGrants(g);
+			const g2 = grantsV2.readGrantsV2();
+			const catalog = grantsV2.loadPermissions();
+			const lines: string[] = [];
+			const v1Projects = Object.values(g.projects);
+			if (v1Projects.length || Object.keys(g.sources).length) {
+				lines.push("v1 grants (pi-roles.json):");
+				for (const x of v1Projects) {
+					lines.push(`  ${x.name}: ${x.roles.join(", ") || "no roles"}${x.default ? ` (default ${x.default})` : ""}${x.sandbox ? ", sandbox on" : ""}`);
+				}
+				for (const [id, src] of Object.entries(g.sources)) {
+					lines.push(`  ${id} sources: ${Object.entries(src).map(([k, v]) => `${k}=${v.startsWith("value:") ? v : v.split(":")[0]}`).join(", ")}`);
+				}
+			}
+			const v2Entries = Object.entries(g2.projects);
+			if (v2Entries.length) {
+				lines.push("v2 grants (pi-grants.json):");
+				const byId = new Map(listProjects().map((p) => [p.id, p]));
+				for (const [pid, projGrant] of v2Entries) {
+					const proj = byId.get(pid);
+					for (const [roleId, pinned] of Object.entries(projGrant.roles)) {
+						let wants: string[] = [];
+						if (proj) {
+							try {
+								wants = loadRole(proj, roleId, { fetch: false }).wants ?? [];
+							} catch {}
+						}
+						const diff = grantsV2.diffRoleGrantV2(roleId, wants, pinned, catalog);
+						const notes: string[] = [];
+						if (diff.missing.length) notes.push(`missing wants: ${diff.missing.join(", ")}`);
+						if (diff.changed.length) notes.push(`changed: ${diff.changed.map((c) => `${c.name} (${c.reason})`).join(", ")}`);
+						lines.push(`  ${projGrant.name} / ${roleId}: granted [${diff.granted.join(", ")}]${wants.length ? ` vs wants [${wants.join(", ")}]` : ""}${notes.length ? ` — ${notes.join("; ")}` : ""}`);
+						// Re-pin any changed permissions to their current catalog definitions on sign.
+						projGrant.roles[roleId] = diff.granted.map((name) => {
+							const def = catalog.get(name);
+							if (!def) throw new Error(`Cannot sign ${roleId}: permission "${name}" missing from ${grantsV2.permissionsDir()}`);
+							return grantsV2.pinPermission(def);
+						});
+					}
+				}
+			}
+			if (!(await ctx.ui.confirm("Sign role grants", `${lines.join("\n")}\n\nSign?`))) return;
+			if (v1Projects.length || Object.keys(g.sources).length || existsSync(roles.rolesFile())) saveSignedGrants(g);
+			if (v2Entries.length) grantsV2.saveSignedGrantsV2(g2);
 			refresh(ctx);
 			ctx.ui.notify("Grants signed.", "info");
 		},
@@ -493,19 +554,23 @@ export default function (pi: ExtensionAPI) {
 		},
 	};
 
+	async function ensureTrustAnchor(ctx: ExtensionCommandContext): Promise<boolean> {
+		if (existsSync(allowedSignersFile())) return true;
+		const [key] = agentKeys();
+		if (!key) throw new Error("No SSH key in the agent to sign grants with (1Password SSH agent).");
+		const ok = await ctx.ui.confirm(
+			"Set up grant signing",
+			`Trust ${key.split(" ").slice(0, 2).join(" ").slice(0, 60)}… (${key.split(" ")[2] ?? ""}) to sign role grants? Stored in ${allowedSignersFile()}.`,
+		);
+		if (!ok) return false;
+		writeTrustAnchor(key);
+		return true;
+	}
+
 	/** The grants file to edit, after setting up the trust anchor and refusing to build on a tampered file. */
 	async function editableGrants(ctx: ExtensionCommandContext, { reviewed = false } = {}): Promise<GrantsFile | undefined> {
 		if (process.env.PI_ROLE) throw new Error("Role runs can't change grants.");
-		if (!existsSync(allowedSignersFile())) {
-			const [key] = agentKeys();
-			if (!key) throw new Error("No SSH key in the agent to sign grants with (1Password SSH agent).");
-			const ok = await ctx.ui.confirm(
-				"Set up grant signing",
-				`Trust ${key.split(" ").slice(0, 2).join(" ").slice(0, 60)}… (${key.split(" ")[2] ?? ""}) to sign role grants? Stored in ${allowedSignersFile()}.`,
-			);
-			if (!ok) return undefined;
-			writeTrustAnchor(key);
-		}
+		if (!(await ensureTrustAnchor(ctx))) return undefined;
 		const g = readGrants();
 		const { problem } = trustedGrants();
 		if (grantsStatus(g, problem) === "tampered" && !reviewed) {
