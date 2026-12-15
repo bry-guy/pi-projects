@@ -8,6 +8,7 @@ import { relative, resolve } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { bg, deliver, runner, sessions, stillRunning, track, waitForRun } from "./role-runs.ts";
+import { hasV2GrantEntry, verifyRoleGrantV2 } from "./grants-v2.ts";
 import { loadRole, roleRunStart, runName, trustedGrants, validateRoleId } from "./roles.ts";
 import { assertActive, isInside, projectForCwd } from "./store.ts";
 
@@ -52,16 +53,23 @@ export function registerRoleAgent(pi: ExtensionAPI) {
 			),
 		}),
 		async execute(_id, params, signal, onUpdate, ctx: ExtensionContext) {
+			if (process.env.PI_ROLE) throw new Error("Role runs cannot start another role run.");
 			const project = projectForCwd(ctx.cwd);
 			if (!project) throw new Error("role_agent needs a pi project session");
 			assertActive(project);
 			const role = validateRoleId(params.role);
-			const { grants, problem } = trustedGrants();
-			if (problem) throw new Error(`Can't start ${role}: ${problem}`);
-			if (!grants.projects[project.id]?.roles.includes(role)) throw new Error(`${role} is not granted to ${project.name}. Bryan grants roles with /project grant.`);
-			loadRole(project, role); // must exist on origin's default branch
-			const via = runner();
-			if (!via) throw new Error("role_agent needs pi-background installed");
+			const roleDef = loadRole(project, role); // must exist on origin's default branch
+			const isV2 = Array.isArray(roleDef.wants) || hasV2GrantEntry(project.id, role);
+			if (isV2) {
+				verifyRoleGrantV2(project.id, project.name, role);
+			} else {
+				const { grants, problem } = trustedGrants();
+				if (problem) throw new Error(`Can't start ${role}: ${problem}`);
+				if (!grants.projects[project.id]?.roles.includes(role)) throw new Error(`${role} is not granted to ${project.name}. Bryan grants roles with /project grant.`);
+			}
+			const via = runner(project, role);
+			if (!via) throw new Error(isV2 ? "role_agent needs the OpenShell role runner extension loaded for v2 grants" : "role_agent needs pi-background installed");
+			if (isV2 && !via.host) throw new Error("role_agent needs the OpenShell role runner extension loaded for v2 grants");
 			const cwd = resolve(project.path, params.cwd ?? ".");
 			if (!isInside(cwd, project.path)) throw new Error("cwd must be inside the project");
 			const parentFile = ctx.sessionManager.getSessionFile() ?? "";
