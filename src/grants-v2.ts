@@ -1,16 +1,23 @@
-// Grants v2 and admin-defined permissions (openshell-mac-plan.md Phase 2).
+// Harness-agnostic grants v2 and admin-defined permissions catalog.
 //
-// - Permissions live in `~/.config/pi-permissions/*.yaml` (PI_PERMISSIONS_DIR), each naming providers, egress rules,
-//   and/or host mounts.
-// - Grants live in `~/.pi/agent/pi-grants.json` (PI_GRANTS_V2_FILE), signed with `ssh-keygen -Y` under its own
-//   namespace (`pi-grants-v2`) using the same trust anchor as `pi-roles.json`.
-// - Each granted permission is pinned as `<name>@<sha256>` of its normalized definition at signing time so edits to
-//   permission files require re-signing.
+// Supports two sources (checked in order):
+// 1. Unified GitOps catalog (`infra/agents/` via AGENT_GRANTS_DIR or auto-detected infra repo):
+//    - Permissions live in `<dir>/permissions/*.yaml` with shared fields and/or `mac:` / `web:` target blocks.
+//    - Grants live in `<dir>/grants.json` keyed by project name (`projects.<name>.roles.<repo>/<role>`).
+//    - When backed by a git checkout, reads from `origin/main` by default (works offline; prevents dirty local edits
+//      from silently widening grants) unless `AGENT_GRANTS_LOCAL=1` is set.
+// 2. Legacy/local SSH-signed grants (`~/.pi/agent/pi-grants.json` + `~/.config/pi-permissions/*.yaml`):
+//    - Signed with `ssh-keygen -Y` under namespace `pi-grants-v2` using the same trust anchor as `pi-roles.json`.
+//    - Used when `PI_GRANTS_V2_FILE` / `PI_PERMISSIONS_DIR` are explicitly set, or as fallback/local override when
+//      `infra/agents/` is absent or does not grant a role.
+//
+// In both modes, every granted permission is pinned as `<name>@<sha256>` of its canonical normalized definition
+// (identical algorithm to `infra/agents/verify.mjs` and `pi-web/workspaced/agent-grants.js`).
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { allowedSignersFile, validateRoleId } from "./roles.ts";
 import { agentDir } from "./store.ts";
 
@@ -18,13 +25,18 @@ export const GRANTS_V2_NAMESPACE = "pi-grants-v2";
 const PRINCIPAL = "pi-roles";
 const PERM_NAME = /^[a-z0-9][a-z0-9._:-]*$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SAFE_GIT = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
+
+export type GrantTarget = "mac" | "web";
 
 export interface EgressRule {
 	host: string;
 	port: number;
 	protocol: "rest" | "tcp";
-	access: "read-only" | "read-write";
+	access: "read-only" | "read-write" | "full";
 	binaries?: string[];
+	allowEncodedSlash?: boolean;
 }
 
 export interface MountRule {
@@ -33,17 +45,56 @@ export interface MountRule {
 	access: "read-only" | "read-write";
 }
 
+export interface MiddlewareRule {
+	middleware: string;
+	hosts: string[];
+	config?: Record<string, unknown>;
+}
+
+export interface PermissionTargetBlock {
+	providers?: string[];
+	egress?: EgressRule[];
+	mounts?: MountRule[];
+	environment?: Record<string, string>;
+	packages?: string[];
+	middlewares?: MiddlewareRule[];
+	noop?: boolean;
+}
+
 export interface PermissionDef {
 	name: string;
 	providers: string[];
 	egress: EgressRule[];
 	mounts: MountRule[];
+	environment?: Record<string, string>;
+	packages?: string[];
+	middlewares?: MiddlewareRule[];
+	mac?: PermissionTargetBlock;
+	web?: PermissionTargetBlock;
 }
 
-export interface ProjectGrantV2 {
+export interface ResolvedPermissionDef {
 	name: string;
-	/** roleId ("<repo>/<role>") -> pinned permission list ("<perm>@<sha256>") */
-	roles: Record<string, string[]>;
+	providers: string[];
+	egress: EgressRule[];
+	mounts: MountRule[];
+	environment: Record<string, string>;
+	packages: string[];
+	middlewares: MiddlewareRule[];
+}
+
+export interface RoleGrantSpec {
+	permissions: string[];
+	web?: Record<string, unknown>;
+	description?: string;
+}
+
+export type RoleGrantEntry = string[] | RoleGrantSpec;
+
+export interface ProjectGrantV2 {
+	name?: string;
+	/** roleId ("<repo>/<role>") -> pinned permission list or rich role grant spec */
+	roles: Record<string, RoleGrantEntry>;
 }
 
 export interface GrantsV2File {
@@ -56,6 +107,7 @@ export interface ResolvedRoleGrantV2 {
 	roleId: string;
 	permissions: PermissionDef[];
 	pinned: string[];
+	source: "gitops" | "local-signed";
 }
 
 export interface RoleGrantDiff {
@@ -67,12 +119,73 @@ export interface RoleGrantDiff {
 	unknownWanted: string[];
 }
 
+export interface VerifyGrantOpts {
+	grantsFile?: string;
+	permsDir?: string;
+	agentsDir?: string;
+	local?: boolean;
+}
+
 export function permissionsDir(): string {
-	return process.env.PI_PERMISSIONS_DIR || join(homedir(), ".config", "pi-permissions");
+	if (process.env.PI_PERMISSIONS_DIR) return process.env.PI_PERMISSIONS_DIR;
+	const agentPerms = join(homedir(), ".config", "agent-permissions");
+	if (existsSync(agentPerms)) return agentPerms;
+	return join(homedir(), ".config", "pi-permissions");
 }
 
 export function grantsV2File(): string {
-	return process.env.PI_GRANTS_V2_FILE || join(agentDir(), "pi-grants.json");
+	if (process.env.PI_GRANTS_V2_FILE) return process.env.PI_GRANTS_V2_FILE;
+	const agentFile = join(homedir(), ".config", "agent-grants.json");
+	if (existsSync(agentFile)) return agentFile;
+	return join(agentDir(), "pi-grants.json");
+}
+
+/** Auto-detect the unified GitOps `infra/agents` directory when not overridden by legacy env vars. */
+export function defaultAgentsDir(): string | undefined {
+	if (process.env.AGENT_GRANTS_DIR) return process.env.AGENT_GRANTS_DIR;
+	// If explicit legacy overrides are set (e.g. unit tests or custom local setups), don't hijack them.
+	if (process.env.PI_GRANTS_V2_FILE || process.env.PI_PERMISSIONS_DIR) return undefined;
+	const candidates = [
+		join(agentDir(), "pi-projects", "homelab", "repos", "infra", "agents"),
+		join(homedir(), "dev", "infra", "agents"),
+	];
+	for (const c of candidates) {
+		if (existsSync(join(c, "grants.json")) || gitHasOriginAgents(c)) return c;
+	}
+	return undefined;
+}
+
+function gitRun(cwd: string, args: string[]): string | undefined {
+	try {
+		return execFileSync("git", [...SAFE_GIT, "-C", cwd, ...args], {
+			encoding: "utf8",
+			timeout: 10_000,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+function gitRepoInfo(dir: string): { root: string; rel: string; ref: string } | undefined {
+	const checkDir = existsSync(dir) ? dir : dirname(dir);
+	if (!existsSync(checkDir)) return undefined;
+	const root = gitRun(checkDir, ["rev-parse", "--show-toplevel"])?.trim();
+	if (!root) return undefined;
+	const rel = relative(root, dir).replace(/\\/g, "/");
+	if (!rel || rel.startsWith("..")) return undefined;
+	const ref =
+		gitRun(root, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])?.trim() ||
+		(gitRun(root, ["rev-parse", "--verify", "-q", "origin/main"]) ? "origin/main" : undefined) ||
+		(gitRun(root, ["rev-parse", "--verify", "-q", "origin/master"]) ? "origin/master" : undefined);
+	if (!ref) return undefined;
+	return { root, rel, ref };
+}
+
+function gitHasOriginAgents(agentsDir: string): boolean {
+	const info = gitRepoInfo(agentsDir);
+	if (!info) return false;
+	return gitRun(info.root, ["cat-file", "-e", `${info.ref}:${info.rel}/grants.json`]) !== undefined;
 }
 
 /** Stable JSON (sorted keys) for deterministic hashing and signing. */
@@ -124,7 +237,6 @@ export function parseSimpleYaml(text: string): Record<string, unknown> {
 	const lines = text
 		.split(/\r?\n/)
 		.map((line) => {
-			// Strip `#` comments outside quotes.
 			let inSingle = false;
 			let inDouble = false;
 			for (let i = 0; i < line.length; i++) {
@@ -162,7 +274,7 @@ export function parseSimpleYaml(text: string): Record<string, unknown> {
 				idx++;
 				if (!rest) {
 					arr.push(parseBlock(baseIndent + 1));
-				} else if (rest.includes(":") && !rest.startsWith('"') && !rest.startsWith("'") && !rest.startsWith("[")) {
+				} else if (/^[A-Za-z0-9_.-]+\s*:(?:\s|$)/.test(rest)) {
 					const colon = rest.indexOf(":");
 					const key = rest.slice(0, colon).trim();
 					const val = rest.slice(colon + 1).trim();
@@ -218,10 +330,11 @@ function asArray<T>(v: T | T[] | undefined | null): T[] {
 	return Array.isArray(v) ? v : [v];
 }
 
-function normalizePermission(raw: Record<string, unknown>, fallbackName: string): PermissionDef {
-	const name = String(raw.name ?? fallbackName).trim();
-	if (!PERM_NAME.test(name)) throw new Error(`Invalid permission name "${name}"`);
-
+function normalizeTargetBlock(
+	raw: Record<string, unknown>,
+	name: string,
+	isTopLevel: boolean,
+): PermissionTargetBlock & { providers?: string[]; egress?: EgressRule[]; mounts?: MountRule[] } {
 	const providers = [
 		...asArray(raw.provider as string | string[] | undefined),
 		...asArray(raw.providers as string | string[] | undefined),
@@ -242,18 +355,20 @@ function normalizePermission(raw: Record<string, unknown>, fallbackName: string)
 		}
 		const accessRaw = String(e.access ?? "read-only").trim();
 		const access = accessRaw === "read/write" ? "read-write" : accessRaw;
-		if (access !== "read-only" && access !== "read-write") {
+		if (access !== "read-only" && access !== "read-write" && access !== "full") {
 			throw new Error(`Permission "${name}": unsupported egress access "${accessRaw}"`);
 		}
 		const binaries = asArray(e.binaries as string | string[] | undefined)
 			.map((b) => String(b).trim())
 			.filter(Boolean);
+		const allowEncodedSlash = e.allowEncodedSlash === true || e.allow_encoded_slash === true;
 		return {
 			host,
 			port,
 			protocol,
 			access,
 			...(binaries.length ? { binaries: [...new Set(binaries)].sort() } : {}),
+			...(allowEncodedSlash ? { allowEncodedSlash: true } : {}),
 		};
 	});
 
@@ -279,15 +394,122 @@ function normalizePermission(raw: Record<string, unknown>, fallbackName: string)
 		return { source, target, access };
 	});
 
-	if (!providers.length && !egress.length && !mounts.length) {
+	let environment: Record<string, string> | undefined;
+	if (raw.environment != null) {
+		if (typeof raw.environment !== "object" || Array.isArray(raw.environment)) {
+			throw new Error(`Permission "${name}": environment must be a mapping`);
+		}
+		const entries = Object.entries(raw.environment as Record<string, unknown>).map(([k, v]) => {
+			if (!ENV_KEY.test(k)) throw new Error(`Permission "${name}": invalid env var "${k}"`);
+			return [k, String(v)] as [string, string];
+		});
+		if (entries.length) {
+			entries.sort(([a], [b]) => a.localeCompare(b));
+			environment = Object.fromEntries(entries);
+		}
+	}
+
+	const packages = [
+		...new Set(
+			asArray(raw.packages as string | string[] | undefined)
+				.map((p) => String(p).trim())
+				.filter(Boolean),
+		),
+	].sort();
+
+	const middlewares: MiddlewareRule[] = asArray(
+		raw.middlewares as Record<string, unknown> | Record<string, unknown>[] | undefined,
+	).map((m) => {
+		if (!m || typeof m !== "object" || !m.middleware) {
+			throw new Error(`Permission "${name}": invalid middleware entry`);
+		}
+		const hosts = asArray(m.hosts as string | string[] | undefined)
+			.map((h) => String(h).trim())
+			.filter(Boolean);
+		if (!hosts.length) throw new Error(`Permission "${name}": middleware requires hosts`);
+		return {
+			middleware: String(m.middleware).trim(),
+			hosts,
+			...(m.config && typeof m.config === "object" ? { config: m.config as Record<string, unknown> } : {}),
+		};
+	});
+
+	const noop = raw.noop === true;
+
+	if (isTopLevel) {
+		return {
+			providers: [...new Set(providers)].sort(),
+			egress,
+			mounts,
+			...(environment ? { environment } : {}),
+			...(packages.length ? { packages } : {}),
+			...(middlewares.length ? { middlewares } : {}),
+		};
+	}
+
+	const block: PermissionTargetBlock = {};
+	if (providers.length) block.providers = [...new Set(providers)].sort();
+	if (egress.length) block.egress = egress;
+	if (mounts.length) block.mounts = mounts;
+	if (environment) block.environment = environment;
+	if (packages.length) block.packages = packages;
+	if (middlewares.length) block.middlewares = middlewares;
+	if (noop) block.noop = true;
+	if (!Object.keys(block).length) {
+		throw new Error(`Permission "${name}": empty target block (set noop: true if intentional)`);
+	}
+	return block;
+}
+
+export function normalizePermission(raw: Record<string, unknown>, fallbackName: string): PermissionDef {
+	const name = String(raw.name ?? fallbackName).trim();
+	if (!PERM_NAME.test(name)) throw new Error(`Invalid permission name "${name}"`);
+
+	const top = normalizeTargetBlock(raw, name, true);
+	const mac = raw.mac != null ? normalizeTargetBlock(raw.mac as Record<string, unknown>, name, false) : undefined;
+	const web = raw.web != null ? normalizeTargetBlock(raw.web as Record<string, unknown>, name, false) : undefined;
+
+	const hasAny =
+		(top.providers?.length ?? 0) > 0 ||
+		(top.egress?.length ?? 0) > 0 ||
+		(top.mounts?.length ?? 0) > 0 ||
+		Boolean(top.environment) ||
+		(top.packages?.length ?? 0) > 0 ||
+		(top.middlewares?.length ?? 0) > 0 ||
+		Boolean(mac) ||
+		Boolean(web);
+	if (!hasAny) {
 		throw new Error(`Permission "${name}" must define at least one of provider, egress, or mount`);
 	}
 
 	return {
 		name,
-		providers: [...new Set(providers)].sort(),
-		egress,
-		mounts,
+		providers: top.providers ?? [],
+		egress: top.egress ?? [],
+		mounts: top.mounts ?? [],
+		...(top.environment ? { environment: top.environment } : {}),
+		...(top.packages?.length ? { packages: top.packages } : {}),
+		...(top.middlewares?.length ? { middlewares: top.middlewares } : {}),
+		...(mac ? { mac } : {}),
+		...(web ? { web } : {}),
+	};
+}
+
+/** Resolve a target-aware permission into concrete rules for "mac" or "web". Fails closed if target is omitted on a target-scoped permission. */
+export function resolvePermissionForTarget(def: PermissionDef, target: GrantTarget): ResolvedPermissionDef {
+	const other: GrantTarget = target === "mac" ? "web" : "mac";
+	const block = def[target];
+	if (!block && def[other]) {
+		throw new Error(`Permission "${def.name}" is defined for "${other}" only and cannot run on "${target}"`);
+	}
+	return {
+		name: def.name,
+		providers: [...new Set([...def.providers, ...(block?.providers ?? [])])].sort(),
+		egress: [...def.egress, ...(block?.egress ?? [])],
+		mounts: [...def.mounts, ...(block?.mounts ?? [])],
+		environment: { ...(def.environment ?? {}), ...(block?.environment ?? {}) },
+		packages: [...new Set([...(def.packages ?? []), ...(block?.packages ?? [])])].sort(),
+		middlewares: [...(def.middlewares ?? []), ...(block?.middlewares ?? [])],
 	};
 }
 
@@ -311,7 +533,14 @@ export function parsePin(entry: string): { name: string; digest: string } {
 	return { name, digest };
 }
 
-/** Load all permission definitions from `~/.config/pi-permissions/*.{yaml,yml}`. */
+export function roleGrantPins(entry: RoleGrantEntry | undefined): string[] | undefined {
+	if (!entry) return undefined;
+	if (Array.isArray(entry)) return entry;
+	if (typeof entry === "object" && Array.isArray(entry.permissions)) return entry.permissions;
+	return undefined;
+}
+
+/** Load all permission definitions from a filesystem directory (`*.yaml` / `*.yml`). */
 export function loadPermissions(dir = permissionsDir()): Map<string, PermissionDef> {
 	const map = new Map<string, PermissionDef>();
 	if (!existsSync(dir)) return map;
@@ -325,6 +554,43 @@ export function loadPermissions(dir = permissionsDir()): Map<string, PermissionD
 		map.set(def.name, def);
 	}
 	return map;
+}
+
+/** Load unified GitOps catalog + grants from `infra/agents` (reading from `origin/main` when git-backed unless `local` is true). */
+export function loadGitOpsAgents(
+	agentsDir: string,
+	{ local = process.env.AGENT_GRANTS_LOCAL === "1" } = {},
+): { grants: GrantsV2File; catalog: Map<string, PermissionDef>; origin: string } | undefined {
+	const gitInfo = !local ? gitRepoInfo(agentsDir) : undefined;
+	if (gitInfo) {
+		const rawGrants = gitRun(gitInfo.root, ["show", `${gitInfo.ref}:${gitInfo.rel}/grants.json`]);
+		if (rawGrants !== undefined) {
+			const parsed = JSON.parse(rawGrants) as GrantsV2File;
+			const grants: GrantsV2File = { version: 2, projects: parsed.projects ?? {} };
+			const catalog = new Map<string, PermissionDef>();
+			const tree = gitRun(gitInfo.root, ["ls-tree", "--name-only", `${gitInfo.ref}:${gitInfo.rel}/permissions`]) ?? "";
+			for (const file of tree.split("\n").map((s) => s.trim()).filter(Boolean).sort()) {
+				if (!file.endsWith(".yaml") && !file.endsWith(".yml")) continue;
+				const content = gitRun(gitInfo.root, ["show", `${gitInfo.ref}:${gitInfo.rel}/permissions/${file}`]);
+				if (content === undefined) continue;
+				const raw = parseSimpleYaml(content);
+				const fallback = file.replace(/\.(yaml|yml)$/, "");
+				const def = normalizePermission(raw, fallback);
+				if (catalog.has(def.name)) throw new Error(`Duplicate permission "${def.name}" in ${gitInfo.ref}`);
+				catalog.set(def.name, def);
+			}
+			return { grants, catalog, origin: `${gitInfo.ref}:${gitInfo.rel}` };
+		}
+		// Repo exists but origin/main does not have agents/grants.json yet — do not silently read uncommitted worktree edits unless local=true.
+		return undefined;
+	}
+
+	const grantsPath = join(agentsDir, "grants.json");
+	if (!existsSync(grantsPath)) return undefined;
+	const parsed = JSON.parse(readFileSync(grantsPath, "utf8")) as GrantsV2File;
+	const grants: GrantsV2File = { version: 2, projects: parsed.projects ?? {} };
+	const catalog = loadPermissions(join(agentsDir, "permissions"));
+	return { grants, catalog, origin: agentsDir };
 }
 
 export function readGrantsV2(file = grantsV2File()): GrantsV2File {
@@ -402,53 +668,150 @@ export function saveSignedGrantsV2(g: GrantsV2File, file = grantsV2File()): void
 	writeFileSync(file, `${JSON.stringify(next, null, "\t")}\n`, { mode: 0o600 });
 }
 
-/** True when `pi-grants.json` (signed or tampered) has an entry for this project + role. */
-export function hasV2GrantEntry(projectId: string, roleId: string, file = grantsV2File()): boolean {
-	const g = readGrantsV2(file);
-	return Boolean(g.projects[projectId]?.roles && Object.prototype.hasOwnProperty.call(g.projects[projectId]!.roles, roleId));
+function lookupProjectRoles(grants: GrantsV2File, projectId: string, projectName?: string): Record<string, RoleGrantEntry> | undefined {
+	if (projectName && grants.projects[projectName]?.roles) return grants.projects[projectName]!.roles;
+	if (grants.projects[projectId]?.roles) return grants.projects[projectId]!.roles;
+	if (projectName) {
+		for (const p of Object.values(grants.projects)) {
+			if (p?.name === projectName && p.roles) return p.roles;
+		}
+	}
+	return undefined;
+}
+
+/** List all v2 granted role IDs for a project across GitOps `infra/agents` and local signed `pi-grants.json`. */
+export function listGrantedRolesV2(
+	projectId: string,
+	projectName: string,
+	opts: VerifyGrantOpts = {},
+): { roles: string[]; sourceByRole: Record<string, "gitops" | "local-signed"> } {
+	const sourceByRole: Record<string, "gitops" | "local-signed"> = {};
+	const dir = opts.agentsDir ?? (!opts.grantsFile && !opts.permsDir ? defaultAgentsDir() : undefined);
+	if (dir) {
+		try {
+			const loaded = loadGitOpsAgents(dir, { local: opts.local });
+			const roles = loaded ? lookupProjectRoles(loaded.grants, projectId, projectName) : undefined;
+			for (const roleId of Object.keys(roles ?? {})) sourceByRole[roleId] = "gitops";
+		} catch {}
+	}
+	const { grants } = trustedGrantsV2(opts.grantsFile);
+	const localRoles = lookupProjectRoles(grants, projectId, projectName);
+	for (const roleId of Object.keys(localRoles ?? {})) {
+		if (!sourceByRole[roleId]) sourceByRole[roleId] = "local-signed";
+	}
+	return { roles: Object.keys(sourceByRole), sourceByRole };
+}
+
+/** True when either GitOps `infra/agents/grants.json` or local `pi-grants.json` (signed or tampered) has an entry for this project + role. */
+export function hasV2GrantEntry(
+	projectId: string,
+	roleId: string,
+	file?: string,
+	projectName?: string,
+	opts: VerifyGrantOpts = {},
+): boolean {
+	const dir = opts.agentsDir ?? (!file && !opts.grantsFile && !opts.permsDir ? defaultAgentsDir() : undefined);
+	if (dir) {
+		try {
+			const loaded = loadGitOpsAgents(dir, { local: opts.local });
+			const roles = loaded ? lookupProjectRoles(loaded.grants, projectId, projectName) : undefined;
+			if (roles && Object.prototype.hasOwnProperty.call(roles, roleId)) return true;
+		} catch {}
+	}
+	const g = readGrantsV2(file ?? opts.grantsFile);
+	const roles = lookupProjectRoles(g, projectId, projectName);
+	return Boolean(roles && Object.prototype.hasOwnProperty.call(roles, roleId));
+}
+
+function verifyPinnedList(
+	roleId: string,
+	pinned: string[],
+	catalog: Map<string, PermissionDef>,
+	originDesc: string,
+	remediateHint: string,
+): PermissionDef[] {
+	const permissions: PermissionDef[] = [];
+	for (const entry of pinned) {
+		const { name, digest } = parsePin(entry);
+		const def = catalog.get(name);
+		if (!def) throw new Error(`Can't start ${roleId}: unknown permission "${name}" (not found in ${originDesc})`);
+		const actual = permissionDigest(def);
+		if (actual !== digest) {
+			throw new Error(`Can't start ${roleId}: permission "${name}" changed since signing/pinning; ${remediateHint}`);
+		}
+		permissions.push(def);
+	}
+	return permissions;
 }
 
 /**
- * Verify signature, role membership, permission existence, and pinned digests for a v2 role run.
+ * Verify role membership, permission existence, and pinned SHA-256 digests for a v2 role run.
+ * Checks unified GitOps `infra/agents` first (when configured/detected), then falls back to local SSH-signed `pi-grants.json`.
  * Throws a plain error on any refusal (tampered, ungranted, unknown permission, or changed definition).
  */
 export function verifyRoleGrantV2(
 	projectId: string,
 	projectName: string,
 	roleId: string,
-	opts: { grantsFile?: string; permsDir?: string } = {},
+	opts: VerifyGrantOpts = {},
 ): ResolvedRoleGrantV2 {
 	validateRoleId(roleId);
+
+	const dir = opts.agentsDir ?? (!opts.grantsFile && !opts.permsDir ? defaultAgentsDir() : undefined);
+	if (dir) {
+		const loaded = loadGitOpsAgents(dir, { local: opts.local });
+		if (loaded) {
+			const roles = lookupProjectRoles(loaded.grants, projectId, projectName);
+			const pinned = roleGrantPins(roles?.[roleId]);
+			if (pinned) {
+				const permissions = verifyPinnedList(
+					roleId,
+					pinned,
+					loaded.catalog,
+					loaded.origin,
+					"update pins in infra/agents/grants.json with agent-grant",
+				);
+				return { roleId, permissions, pinned, source: "gitops" };
+			}
+			// If explicitly passed agentsDir, fail closed here rather than silently falling back.
+			if (opts.agentsDir) {
+				throw new Error(`${roleId} is not granted to ${projectName} in ${loaded.origin}. Grant via agent-grant add ${projectName} ${roleId} <perm> --pr.`);
+			}
+		} else if (opts.agentsDir) {
+			throw new Error(`Can't start ${roleId}: no grants.json found in ${opts.agentsDir}`);
+		}
+	}
+
 	const { grants, problem } = trustedGrantsV2(opts.grantsFile);
 	if (problem) throw new Error(`Can't start ${roleId}: ${problem}`);
-	const pinned = grants.projects[projectId]?.roles?.[roleId];
-	if (!pinned) throw new Error(`${roleId} is not granted in v2 grants for ${projectName}. Run /project grant ${roleId}.`);
+	const roles = lookupProjectRoles(grants, projectId, projectName);
+	const pinned = roleGrantPins(roles?.[roleId]);
+	if (!pinned) {
+		throw new Error(`${roleId} is not granted in v2 grants for ${projectName}. Grant via agent-grant add or /project grant ${roleId}.`);
+	}
 
 	const catalog = loadPermissions(opts.permsDir);
-	const permissions: PermissionDef[] = [];
-	for (const entry of pinned) {
-		const { name, digest } = parsePin(entry);
-		const def = catalog.get(name);
-		if (!def) throw new Error(`Can't start ${roleId}: unknown permission "${name}" (not found in ${opts.permsDir ?? permissionsDir()})`);
-		const actual = permissionDigest(def);
-		if (actual !== digest) {
-			throw new Error(`Can't start ${roleId}: permission "${name}" changed since signing; re-sign with /project sign`);
-		}
-		permissions.push(def);
-	}
-	return { roleId, permissions, pinned };
+	const permissions = verifyPinnedList(
+		roleId,
+		pinned,
+		catalog,
+		opts.permsDir ?? permissionsDir(),
+		"re-sign with /project sign",
+	);
+	return { roleId, permissions, pinned, source: "local-signed" };
 }
 
-/** Compare a role's `wants` against its signed v2 grant and current permission definitions (for `/project sign`). */
+/** Compare a role's `wants` against its v2 grant and current permission definitions (for `/project sign`). */
 export function diffRoleGrantV2(
 	roleId: string,
 	wants: string[],
-	pinned: string[] | undefined,
+	pinnedEntry: RoleGrantEntry | undefined,
 	catalog: Map<string, PermissionDef>,
 ): RoleGrantDiff {
+	const pinned = roleGrantPins(pinnedEntry) ?? [];
 	const grantedNames: string[] = [];
 	const changed: RoleGrantDiff["changed"] = [];
-	for (const entry of pinned ?? []) {
+	for (const entry of pinned) {
 		try {
 			const { name, digest } = parsePin(entry);
 			grantedNames.push(name);

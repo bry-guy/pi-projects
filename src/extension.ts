@@ -417,7 +417,19 @@ export default function (pi: ExtensionAPI) {
 				}
 				lines.push(`${id}${g?.default === id ? " (default)" : ""}: ${state}`);
 			}
-			if (!g?.roles.length) lines.push("No roles granted. /project grant <repo>/<role>");
+			const v2List = grantsV2.listGrantedRolesV2(p.id, p.name);
+			for (const id of v2List.roles) {
+				const src = v2List.sourceByRole[id] === "gitops" ? "infra/agents" : "pi-grants.json";
+				let state = `v2 (${src})`;
+				try {
+					const resolved = grantsV2.verifyRoleGrantV2(p.id, p.name, id);
+					state = `v2 (${src}): ${resolved.permissions.map((x) => x.name).join(", ") || "none"}`;
+				} catch (e) {
+					state = `v2 (${src}) INVALID: ${(e as Error).message}`;
+				}
+				lines.push(`${id}: ${state}`);
+			}
+			if (!g?.roles.length && !v2List.roles.length) lines.push("No roles granted. Use agent-grant or /project grant <repo>/<role>");
 			ctx.ui.notify(lines.join("\n"), problem ? "warning" : "info");
 		},
 		async grant(arg, ctx) {
