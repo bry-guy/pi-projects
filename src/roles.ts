@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { agentDir, type Project, ROLE_RUN_PREFIX, SAFE_GIT } from "./store.ts";
-import { trustedGrantsV2 } from "./grants-v2.ts";
+import { listGrantedRolesV2 } from "./grants-v2.ts";
 
 const NAMESPACE = "pi-roles";
 const PRINCIPAL = "pi-roles";
@@ -211,7 +211,16 @@ function isPureV2Role(r: Role): boolean {
 	return Array.isArray(r.wants) && !r.egress && !r.secrets && !r.broker && !r.tools;
 }
 
-/** The role file as merged on origin's default branch (fetches first unless fetch is false). */
+function showRoleFile(dir: string, ref: string, role: string): Role | undefined {
+	for (const rel of [`.agents/roles/${role}.json`, `.pi/roles/${role}.json`]) {
+		try {
+			return JSON.parse(git(dir, ["show", `${ref}:${rel}`])) as Role;
+		} catch {}
+	}
+	return undefined;
+}
+
+/** The role file as merged on origin's default branch (fetches first unless fetch is false). Checks .agents/roles/ first, then .pi/roles/. */
 export function loadRole(project: Project, roleId: string, { fetch = true } = {}): Role {
 	const [repo, role] = validateRoleId(roleId).split("/");
 	const dir = join(project.path, "repos", repo);
@@ -224,24 +233,20 @@ export function loadRole(project: Project, roleId: string, { fetch = true } = {}
 		}
 	}
 	const ref = originDefault(dir);
-	try {
-		return JSON.parse(git(dir, ["show", `${ref}:.pi/roles/${role}.json`])) as Role;
-	} catch {
-		// Unmerged v2 role branch fallback: v2 role files carry only advisory description/wants
-		// (permissions are enforced strictly by signed, digest-pinned pi-grants.json).
-		const candidates = process.env.PI_ROLES_REF
-			? [process.env.PI_ROLES_REF]
-			: git(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
-					.split("\n")
-					.filter(Boolean);
-		for (const branch of candidates) {
-			try {
-				const parsed = JSON.parse(git(dir, ["show", `${branch}:.pi/roles/${role}.json`])) as Role;
-				if (isPureV2Role(parsed)) return parsed;
-			} catch {}
-		}
-		throw new Error(`Role ${roleId}: no .pi/roles/${role}.json on ${ref}`);
+	const merged = showRoleFile(dir, ref, role);
+	if (merged) return merged;
+	// Unmerged v2 role branch fallback: v2 role files carry only advisory description/wants
+	// (permissions are enforced strictly by pinned grants in infra/agents/grants.json or signed pi-grants.json).
+	const candidates = process.env.PI_ROLES_REF
+		? [process.env.PI_ROLES_REF]
+		: git(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+				.split("\n")
+				.filter(Boolean);
+	for (const branch of candidates) {
+		const parsed = showRoleFile(dir, branch, role);
+		if (parsed && isPureV2Role(parsed)) return parsed;
 	}
+	throw new Error(`Role ${roleId}: no .agents/roles/${role}.json or .pi/roles/${role}.json on ${ref}`);
 }
 
 export interface SessionRole {
@@ -264,8 +269,8 @@ export interface SessionRole {
 export function sessionRole(project: Project, env: NodeJS.ProcessEnv = process.env, opts = { fetch: true }): SessionRole {
 	const { grants, problem } = trustedGrants();
 	const grant = grants.projects[project.id];
-	const v2 = trustedGrantsV2().grants.projects[project.id];
-	const v2Roles = v2 ? Object.keys(v2.roles) : undefined;
+	const v2List = listGrantedRolesV2(project.id, project.name).roles;
+	const v2Roles = v2List.length ? v2List : undefined;
 	const requested = env.PI_ROLE;
 	// Tampered grants fail closed into the sandbox.
 	const status = grantsStatus(readGrants(), problem);
