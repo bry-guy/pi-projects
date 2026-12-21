@@ -277,7 +277,7 @@ async function openHerdrRoleViewer(plan: SandboxExecutionPlan, logFile: string, 
 				"--source",
 				"custom:agent-trust",
 				"--token",
-				`trust=🔒 ${shortRole}`,
+				"trust=role",
 				"--token",
 				"prefix=🔒",
 				"--token",
@@ -302,7 +302,7 @@ async function openHerdrRoleViewer(plan: SandboxExecutionPlan, logFile: string, 
 			{ timeout: 2500 },
 		).catch(() => {});
 
-		const viewerScript = `clear; printf '\\033[1;32m🔒 SANDBOXED ROLE: %s\\033[0m  (project: %s · sandbox: %s)\\n\\n' '${plan.role}' '${plan.project}' '${plan.sandboxName}'; tail -n +1 -f '${logFile}' & TPID=$!; while [ ! -f '${doneFile}' ]; do sleep 0.25; done; sleep 0.2; kill $TPID 2>/dev/null || true; printf '\\n\\033[2m--- %s ---\\033[0m\\n' "$(cat '${doneFile}')"`;
+		const viewerScript = `clear; printf '\\033[1;32m🔒 sandboxed role: %s\\033[0m  (project: %s · sandbox: %s)\\n\\n' '${plan.role}' '${plan.project}' '${plan.sandboxName}'; tail -n +1 -f '${logFile}' & TPID=$!; while [ ! -f '${doneFile}' ]; do sleep 0.25; done; sleep 0.2; kill $TPID 2>/dev/null || true; printf '\\n\\033[2m--- %s ---\\033[0m\\n' "$(cat '${doneFile}')"`;
 		await execFileAsync("herdr", ["pane", "run", paneId, viewerScript], { timeout: 2500 }).catch(() => {});
 	} catch {
 		return noop;
@@ -489,8 +489,6 @@ export const defaultSandboxExecutor: SandboxExecutor = async (plan, { signal, on
 
 export interface OpenShellRunnerOptions {
 	executor?: SandboxExecutor;
-	grantsFile?: string;
-	permsDir?: string;
 	agentsDir?: string;
 	local?: boolean;
 	image?: string;
@@ -517,7 +515,7 @@ export function createOpenShellRunner(opts: OpenShellRunnerOptions = {}): HostRu
 	return {
 		followUps: false,
 		handles(project, role) {
-			if (hasV2GrantEntry(project.id, role, opts.grantsFile, project.name, { agentsDir: opts.agentsDir, local: opts.local })) {
+			if (hasV2GrantEntry(project.id, role, project.name, { agentsDir: opts.agentsDir, local: opts.local })) {
 				return true;
 			}
 			try {
@@ -536,8 +534,6 @@ export function createOpenShellRunner(opts: OpenShellRunnerOptions = {}): HostRu
 
 			// Re-verify grant membership, permission existence, and pinned SHA-256 digests.
 			const resolvedGrant = verifyRoleGrantV2(project.id, project.name, o.role, {
-				grantsFile: opts.grantsFile,
-				permsDir: opts.permsDir,
 				agentsDir: opts.agentsDir,
 				local: opts.local,
 			});

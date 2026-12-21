@@ -11,14 +11,12 @@ const view = new URL("../node_modules/@earendil-works/pi-coding-agent/dist/core/
 registerHooks({ resolve: (spec, context, next) => (spec === "@earendil-works/pi-ai" ? { url: view, shortCircuit: true } : next(spec, context)) });
 
 const {
-	diffRoleGrantV2,
 	loadPermissions,
 	normalizePermission,
 	parseSimpleYaml,
 	permissionDigest,
 	pinPermission,
 	resolvePermissionForTarget,
-	saveSignedGrantsV2,
 	verifyRoleGrantV2,
 } = await import("../src/grants-v2.ts");
 const {
@@ -38,23 +36,26 @@ function setupEnv(t: test.TestContext) {
 		PI_ROLES_FILE: process.env.PI_ROLES_FILE,
 		PI_ROLES_ALLOWED_SIGNERS: process.env.PI_ROLES_ALLOWED_SIGNERS,
 		PI_ROLES_SIGNING_KEY: process.env.PI_ROLES_SIGNING_KEY,
-		PI_GRANTS_V2_FILE: process.env.PI_GRANTS_V2_FILE,
-		PI_PERMISSIONS_DIR: process.env.PI_PERMISSIONS_DIR,
+		AGENT_GRANTS_DIR: process.env.AGENT_GRANTS_DIR,
+		AGENT_GRANTS_LOCAL: process.env.AGENT_GRANTS_LOCAL,
 		PI_ROLE: process.env.PI_ROLE,
 	};
 	const key = join(root, "id_ed25519");
 	execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-q", "-f", key]);
 
+	const agentsDir = join(root, "agents");
+	const permsDir = join(agentsDir, "permissions");
+
 	process.env.PI_PROJECTS_DIR = join(root, "projects");
 	process.env.PI_ROLES_FILE = join(root, "pi-roles.json");
 	process.env.PI_ROLES_ALLOWED_SIGNERS = join(root, "allowed_signers");
 	process.env.PI_ROLES_SIGNING_KEY = key;
-	process.env.PI_GRANTS_V2_FILE = join(root, "pi-grants.json");
-	process.env.PI_PERMISSIONS_DIR = join(root, "pi-permissions");
+	process.env.AGENT_GRANTS_DIR = agentsDir;
+	delete process.env.AGENT_GRANTS_LOCAL;
 	delete process.env.PI_ROLE;
 
 	writeTrustAnchor(readFileSync(`${key}.pub`, "utf8").trim());
-	mkdirSync(process.env.PI_PERMISSIONS_DIR, { recursive: true });
+	mkdirSync(permsDir, { recursive: true });
 
 	const prevHost = (globalThis as any)[Symbol.for("pi-role-runner.v1")];
 	const prevBg = (globalThis as any)[Symbol.for("pi-background.v1")];
@@ -71,7 +72,11 @@ function setupEnv(t: test.TestContext) {
 		rmSync(root, { recursive: true, force: true });
 	});
 
-	return { root, permsDir: process.env.PI_PERMISSIONS_DIR, grantsFile: process.env.PI_GRANTS_V2_FILE };
+	return { root, agentsDir, permsDir };
+}
+
+function writeGrants(agentsDir: string, projects: Record<string, { roles: Record<string, string[] | { permissions: string[] }> }>) {
+	writeFileSync(join(agentsDir, "grants.json"), JSON.stringify({ version: 2, projects }, null, 2));
 }
 
 function makeProjectWithRoles(root: string, roleFiles: Record<string, object>) {
@@ -107,8 +112,8 @@ function mountRoleAgent() {
 	return tool;
 }
 
-test("v2 grants: ungranted, tampered, unknown permission, and changed definition are all refused", async (t) => {
-	const { root, permsDir, grantsFile } = setupEnv(t);
+test("v2 grants: missing catalog, ungranted, bad pin, unknown permission, and changed definition are all refused", async (t) => {
+	const { root, agentsDir, permsDir } = setupEnv(t);
 	const project = makeProjectWithRoles(root, {
 		"castaway-operator": { description: "reads castaway", wants: ["castaway-repo-read", "castaway-api-read"] },
 	});
@@ -136,50 +141,46 @@ test("v2 grants: ungranted, tampered, unknown permission, and changed definition
 		].join("\n"),
 	);
 
-	// 1. Ungranted role is refused.
+	// 1. Missing grants.json is refused.
 	assert.throws(
 		() => verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator"),
-		/not signed|not granted/i,
+		/no grants\.json found/i,
 	);
 
-	const catalog = loadPermissions();
-	saveSignedGrantsV2({
-		version: 2,
-		projects: {
-			[project.id]: {
-				name: project.name,
-				roles: { "castaway/castaway-operator": [pinPermission(catalog.get("castaway-repo-read")!)] },
-			},
+	// 2. Ungranted role is refused.
+	writeGrants(agentsDir, { castaway: { roles: {} } });
+	assert.throws(
+		() => verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator"),
+		/not granted/i,
+	);
+
+	// Valid pinned grant verifies cleanly.
+	const catalog = loadPermissions(permsDir);
+	writeGrants(agentsDir, {
+		castaway: {
+			roles: { "castaway/castaway-operator": { permissions: [pinPermission(catalog.get("castaway-repo-read")!)] } },
 		},
 	});
-
-	// Valid signed grant verifies cleanly.
 	const ok = verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator");
 	assert.deepEqual(ok.permissions.map((p) => p.name), ["castaway-repo-read"]);
 
-	// 2. Tampered grant is refused.
-	const tampered = JSON.parse(readFileSync(grantsFile, "utf8"));
-	tampered.projects[project.id].roles["castaway/castaway-operator"].push(
-		pinPermission(catalog.get("castaway-api-read")!),
-	);
-	writeFileSync(grantsFile, JSON.stringify(tampered, null, 2));
-	assert.throws(
-		() => verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator"),
-		/signature is invalid/i,
-	);
-
-	// Re-sign valid grant.
-	saveSignedGrantsV2({
-		version: 2,
-		projects: {
-			[project.id]: {
-				name: project.name,
-				roles: { "castaway/castaway-operator": [pinPermission(catalog.get("castaway-repo-read")!)] },
-			},
+	// 3. Invalid pin format is refused.
+	writeGrants(agentsDir, {
+		castaway: {
+			roles: { "castaway/castaway-operator": { permissions: ["castaway-repo-read@not-a-sha"] } },
 		},
 	});
+	assert.throws(
+		() => verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator"),
+		/invalid pinned permission/i,
+	);
 
-	// 3. Changed permission definition is refused until re-signed.
+	// Restore valid pin, then mutate the permission file without re-pinning.
+	writeGrants(agentsDir, {
+		castaway: {
+			roles: { "castaway/castaway-operator": { permissions: [pinPermission(catalog.get("castaway-repo-read")!)] } },
+		},
+	});
 	writeFileSync(
 		join(permsDir, "castaway-repo-read.yaml"),
 		[
@@ -192,18 +193,14 @@ test("v2 grants: ungranted, tampered, unknown permission, and changed definition
 	);
 	assert.throws(
 		() => verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator"),
-		/changed since signing/i,
+		/changed since pinning/i,
 	);
 
-	// Re-signing with updated digest succeeds.
-	const updatedCatalog = loadPermissions();
-	saveSignedGrantsV2({
-		version: 2,
-		projects: {
-			[project.id]: {
-				name: project.name,
-				roles: { "castaway/castaway-operator": [pinPermission(updatedCatalog.get("castaway-repo-read")!)] },
-			},
+	// Re-pinning with updated digest succeeds.
+	const updatedCatalog = loadPermissions(permsDir);
+	writeGrants(agentsDir, {
+		castaway: {
+			roles: { "castaway/castaway-operator": { permissions: [pinPermission(updatedCatalog.get("castaway-repo-read")!)] } },
 		},
 	});
 	assert.equal(verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator").permissions[0]?.mounts[0]?.access, "read-write");
@@ -216,8 +213,58 @@ test("v2 grants: ungranted, tampered, unknown permission, and changed definition
 	);
 });
 
-test("v2 grants: role lacking a wanted permission runs without it and sign diff shows the gap", async (t) => {
-	const { root, permsDir } = setupEnv(t);
+test("v2 grants: git-backed catalog reads origin/main by default and ignores dirty local edits unless local=true", async (t) => {
+	const { root } = setupEnv(t);
+	const project = makeProjectWithRoles(root, {
+		"castaway-operator": { description: "reads castaway", wants: ["castaway-repo-read", "castaway-api-read"] },
+	});
+
+	const origin = join(root, "infra-origin.git");
+	execFileSync("git", ["init", "--bare", "-b", "main", origin], { stdio: "ignore" });
+	const infraRepo = join(root, "infra");
+	execFileSync("git", ["clone", origin, infraRepo], { stdio: "ignore" });
+	execFileSync("git", ["-C", infraRepo, "config", "user.email", "test@example.com"]);
+	execFileSync("git", ["-C", infraRepo, "config", "user.name", "Test"]);
+
+	const gitAgents = join(infraRepo, "agents");
+	mkdirSync(join(gitAgents, "permissions"), { recursive: true });
+	const repoYaml = "name: castaway-repo-read\nmount:\n  source: /Users/Shared/openshell-work/castaway\n  target: /workspace/castaway\n  access: read-only\n";
+	const apiYaml = "name: castaway-api-read\nprovider: castaway-api\negress:\n  - host: host.openshell.internal\n    port: 8080\n    protocol: rest\n    access: read-only\n";
+	writeFileSync(join(gitAgents, "permissions", "castaway-repo-read.yaml"), repoYaml);
+	writeFileSync(join(gitAgents, "permissions", "castaway-api-read.yaml"), apiYaml);
+	const repoDef = normalizePermission(parseSimpleYaml(repoYaml), "castaway-repo-read");
+	const apiDef = normalizePermission(parseSimpleYaml(apiYaml), "castaway-api-read");
+
+	// Push only castaway-repo-read to origin/main.
+	writeGrants(gitAgents, {
+		castaway: { roles: { "castaway/castaway-operator": { permissions: [pinPermission(repoDef)] } } },
+	});
+	execFileSync("git", ["-C", infraRepo, "add", "."], { stdio: "ignore" });
+	execFileSync("git", ["-C", infraRepo, "commit", "-m", "initial grants"], { stdio: "ignore" });
+	execFileSync("git", ["-C", infraRepo, "push", "-u", "origin", "main"], { stdio: "ignore" });
+
+	// Locally widen grants.json without pushing to origin/main.
+	writeGrants(gitAgents, {
+		castaway: {
+			roles: { "castaway/castaway-operator": { permissions: [pinPermission(repoDef), pinPermission(apiDef)] } },
+		},
+	});
+
+	// Default read sees only origin/main (ignores dirty local widening).
+	const fromOrigin = verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator", { agentsDir: gitAgents });
+	assert.deepEqual(fromOrigin.permissions.map((p) => p.name), ["castaway-repo-read"]);
+	assert.match(fromOrigin.origin, /^origin\/main:/);
+
+	// Explicit local: true reads working tree.
+	const fromLocal = verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator", {
+		agentsDir: gitAgents,
+		local: true,
+	});
+	assert.deepEqual(fromLocal.permissions.map((p) => p.name), ["castaway-repo-read", "castaway-api-read"]);
+});
+
+test("v2 grants: role lacking a wanted permission runs strictly with what is granted", async (t) => {
+	const { root, agentsDir, permsDir } = setupEnv(t);
 	const project = makeProjectWithRoles(root, {
 		"castaway-operator": { description: "reads castaway", wants: ["castaway-repo-read", "castaway-api-read"] },
 	});
@@ -231,25 +278,11 @@ test("v2 grants: role lacking a wanted permission runs without it and sign diff 
 		"name: castaway-api-read\nprovider: castaway-api\negress:\n  - host: host.openshell.internal\n    port: 8080\n    protocol: rest\n    access: read-only\n",
 	);
 
-	const catalog = loadPermissions();
-	const pinned = [pinPermission(catalog.get("castaway-repo-read")!)];
-	saveSignedGrantsV2({
-		version: 2,
-		projects: { [project.id]: { name: project.name, roles: { "castaway/castaway-operator": pinned } } },
+	const catalog = loadPermissions(permsDir);
+	writeGrants(agentsDir, {
+		castaway: { roles: { "castaway/castaway-operator": { permissions: [pinPermission(catalog.get("castaway-repo-read")!)] } } },
 	});
 
-	// Sign diff shows the gap.
-	const diff = diffRoleGrantV2(
-		"castaway/castaway-operator",
-		["castaway-repo-read", "castaway-api-read"],
-		pinned,
-		catalog,
-	);
-	assert.deepEqual(diff.granted, ["castaway-repo-read"]);
-	assert.deepEqual(diff.missing, ["castaway-api-read"]);
-	assert.deepEqual(diff.changed, []);
-
-	// Runner creates sandbox with ONLY the granted permission (no castaway-api provider or egress).
 	const plans: SandboxExecutionPlan[] = [];
 	const runner = createOpenShellRunner({
 		executor: async (plan) => {
@@ -274,7 +307,7 @@ test("v2 grants: role lacking a wanted permission runs without it and sign diff 
 });
 
 test("v1 role still runs through pi-background while v2 role runs through OpenShell runner; no nesting; no background/followUp; serialized", async (t) => {
-	const { root, permsDir } = setupEnv(t);
+	const { root, agentsDir, permsDir } = setupEnv(t);
 	const project = makeProjectWithRoles(root, {
 		"v1-dev": { description: "old v1 role", egress: ["github.com"] },
 		"v2-op": { description: "new v2 role", wants: ["castaway-api-read"] },
@@ -290,13 +323,10 @@ test("v1 role still runs through pi-background while v2 role runs through OpenSh
 		projects: { [project.id]: { name: project.name, roles: ["castaway/v1-dev"] } },
 		sources: {},
 	});
-	// Grant v2 role in pi-grants.json
-	const catalog = loadPermissions();
-	saveSignedGrantsV2({
-		version: 2,
-		projects: {
-			[project.id]: { name: project.name, roles: { "castaway/v2-op": [pinPermission(catalog.get("castaway-api-read")!)] } },
-		},
+	// Grant v2 role in GitOps agents/grants.json
+	const catalog = loadPermissions(permsDir);
+	writeGrants(agentsDir, {
+		castaway: { roles: { "castaway/v2-op": { permissions: [pinPermission(catalog.get("castaway-api-read")!)] } } },
 	});
 
 	let active = 0;
@@ -461,24 +491,14 @@ test("unified GitOps agents catalog: target-aware mac/web permissions, .agents/r
 	assert.throws(() => resolvePermissionForTarget(webOnlyDef, "mac"), /defined for "web" only/);
 
 	// Write GitOps grants.json keyed by project name.
-	writeFileSync(
-		join(agentsDir, "grants.json"),
-		JSON.stringify({
-			version: 2,
-			projects: {
-				castaway: {
-					roles: {
-						"castaway/castaway-operator": {
-							permissions: [pinPermission(apiDef)],
-						},
-						"castaway/web-only-role": {
-							permissions: [pinPermission(webOnlyDef)],
-						},
-					},
-				},
+	writeGrants(agentsDir, {
+		castaway: {
+			roles: {
+				"castaway/castaway-operator": { permissions: [pinPermission(apiDef)] },
+				"castaway/web-only-role": { permissions: [pinPermission(webOnlyDef)] },
 			},
-		}),
-	);
+		},
+	});
 
 	// Runner executes using agentsDir, resolves mac: block, and passes environment.
 	const plans: SandboxExecutionPlan[] = [];

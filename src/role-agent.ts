@@ -58,16 +58,16 @@ export function registerRoleAgent(pi: ExtensionAPI) {
 			if (!project) throw new Error("role_agent needs a pi project session");
 			assertActive(project);
 			const role = validateRoleId(params.role);
-			const isV2 = hasV2GrantEntry(project.id, role, undefined, project.name);
+			const isV2 = hasV2GrantEntry(project.id, role, project.name);
 			if (isV2) {
 				verifyRoleGrantV2(project.id, project.name, role);
 				loadRole(project, role); // must exist on origin's default branch
 			} else {
 				const { grants, problem } = trustedGrants();
 				if (problem) throw new Error(`Can't start ${role}: ${problem}`);
-				if (!grants.projects[project.id]?.roles.includes(role)) throw new Error(`${role} is not granted to ${project.name}. Grant via agent-grant or /project grant.`);
+				if (!grants.projects[project.id]?.roles.includes(role)) throw new Error(`${role} is not granted to ${project.name}. Grant via \`writ grant\` or \`/project grant\`.`);
 				const roleDef = loadRole(project, role); // must exist on origin's default branch
-				if (Array.isArray(roleDef.wants)) throw new Error(`${role} is a v2 role and needs a pinned v2 grant in infra/agents/grants.json or pi-grants.json.`);
+				if (Array.isArray(roleDef.wants)) throw new Error(`${role} is an openshell v2 role and needs a pinned grant in infra/agents/grants.json (\`writ grant\`).`);
 			}
 			const via = runner(project, role);
 			if (!via) throw new Error(isV2 ? "role_agent needs the OpenShell role runner extension loaded for v2 grants" : "role_agent needs pi-background installed");
