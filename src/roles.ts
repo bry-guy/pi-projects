@@ -207,6 +207,10 @@ function originDefault(repo: string): string {
 	}
 }
 
+function isPureV2Role(r: Role): boolean {
+	return Array.isArray(r.wants) && !r.egress && !r.secrets && !r.broker && !r.tools;
+}
+
 /** The role file as merged on origin's default branch (fetches first unless fetch is false). */
 export function loadRole(project: Project, roleId: string, { fetch = true } = {}): Role {
 	const [repo, role] = validateRoleId(roleId).split("/");
@@ -220,13 +224,24 @@ export function loadRole(project: Project, roleId: string, { fetch = true } = {}
 		}
 	}
 	const ref = originDefault(dir);
-	let text: string;
 	try {
-		text = git(dir, ["show", `${ref}:.pi/roles/${role}.json`]);
+		return JSON.parse(git(dir, ["show", `${ref}:.pi/roles/${role}.json`])) as Role;
 	} catch {
+		// Unmerged v2 role branch fallback: v2 role files carry only advisory description/wants
+		// (permissions are enforced strictly by signed, digest-pinned pi-grants.json).
+		const candidates = process.env.PI_ROLES_REF
+			? [process.env.PI_ROLES_REF]
+			: git(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+					.split("\n")
+					.filter(Boolean);
+		for (const branch of candidates) {
+			try {
+				const parsed = JSON.parse(git(dir, ["show", `${branch}:.pi/roles/${role}.json`])) as Role;
+				if (isPureV2Role(parsed)) return parsed;
+			} catch {}
+		}
 		throw new Error(`Role ${roleId}: no .pi/roles/${role}.json on ${ref}`);
 	}
-	return JSON.parse(text) as Role;
 }
 
 export interface SessionRole {

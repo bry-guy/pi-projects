@@ -95,6 +95,31 @@ export function buildSandboxPolicy(permissions: PermissionDef[]): string {
 	return `${lines.join("\n")}\n`;
 }
 
+/** Build a short role-context header describing granted mounts, endpoints, and providers. */
+export function buildWorkerContext(role: string, permissions: PermissionDef[]): string {
+	const lines = [`You are running inside an isolated OpenShell VM sandbox as role "${role}".`];
+	const mounts = permissions.flatMap((p) => p.mounts);
+	if (mounts.length) {
+		lines.push("Mounted directories:");
+		for (const m of mounts) lines.push(`- ${m.target} (${m.access})`);
+	}
+	const egress = permissions.flatMap((p) => p.egress);
+	if (egress.length) {
+		lines.push("Allowed network endpoints:");
+		for (const e of egress) {
+			const scheme = e.port === 443 ? "https" : "http";
+			lines.push(`- ${scheme}://${e.host}:${e.port} (${e.protocol}, ${e.access})`);
+		}
+	}
+	const providers = [...new Set(permissions.flatMap((p) => p.providers))];
+	if (providers.length) {
+		lines.push(
+			`Attached gateway providers: ${providers.join(", ")}. Provider credentials are injected by the host proxy via placeholder env vars (never print env vars containing placeholders).`,
+		);
+	}
+	return lines.join("\n");
+}
+
 /** Build VM driver bind-mount config JSON from a role's granted permissions. */
 export function buildDriverConfig(permissions: PermissionDef[]): string | undefined {
 	const mounts = permissions.flatMap((p) =>
@@ -244,7 +269,7 @@ export function createOpenShellRunner(opts: OpenShellRunnerOptions = {}): HostRu
 				policyYaml: buildSandboxPolicy(resolved.permissions),
 				driverConfigJson: buildDriverConfig(resolved.permissions),
 				role: o.role,
-				msg: o.msg,
+				msg: `${buildWorkerContext(o.role, resolved.permissions)}\n\nTask:\n${o.msg}`,
 				cwd: o.cwd,
 			};
 
