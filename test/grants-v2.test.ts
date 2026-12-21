@@ -386,7 +386,7 @@ test("policy and driver config builders produce expected YAML and bind_mounts JS
 	const cfg = JSON.parse(buildDriverConfig(perms)!);
 	assert.deepEqual(cfg, {
 		vm: {
-			bind_mounts: [{ source: "/Users/Shared/openshell-work/castaway", target: "/workspace/castaway", read_only: true }],
+			mounts: [{ source: "/Users/Shared/openshell-work/castaway", target: "/workspace/castaway", read_only: true }],
 		},
 	});
 });

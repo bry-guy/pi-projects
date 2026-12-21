@@ -130,7 +130,7 @@ export function buildDriverConfig(permissions: PermissionDef[]): string | undefi
 		})),
 	);
 	if (!mounts.length) return undefined;
-	return JSON.stringify({ vm: { bind_mounts: mounts } });
+	return JSON.stringify({ vm: { mounts } });
 }
 
 async function waitForSandboxReady(name: string, signal?: AbortSignal, timeoutMs = 60_000): Promise<void> {
