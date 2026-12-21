@@ -18,7 +18,7 @@ const ROLE_ID = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
 
 export interface Role {
 	description?: string;
-	/** v2 roles: permission names defined in ~/.config/pi-permissions/*.yaml */
+	/** v2 OpenShell roles: permission names defined in infra/agents/permissions/*.yaml */
 	wants?: string[];
 	/** Hostnames the sandbox may reach, on top of the default tooling hosts */
 	egress?: string[];
@@ -236,7 +236,7 @@ export function loadRole(project: Project, roleId: string, { fetch = true } = {}
 	const merged = showRoleFile(dir, ref, role);
 	if (merged) return merged;
 	// Unmerged v2 role branch fallback: v2 role files carry only advisory description/wants
-	// (permissions are enforced strictly by pinned grants in infra/agents/grants.json or signed pi-grants.json).
+	// (permissions are enforced strictly by pinned grants in infra/agents/grants.json).
 	const candidates = process.env.PI_ROLES_REF
 		? [process.env.PI_ROLES_REF]
 		: git(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
@@ -252,7 +252,7 @@ export function loadRole(project: Project, roleId: string, { fetch = true } = {}
 export interface SessionRole {
 	/** The project's signed grant, if any */
 	grant?: ProjectGrant;
-	/** Roles granted via v2 grants (pi-grants.json) for this project */
+	/** Roles granted via v2 GitOps grants (infra/agents/grants.json) for this project */
 	v2Roles?: string[];
 	/** Role this session runs as (PI_ROLE or the grant's default) */
 	roleId?: string;

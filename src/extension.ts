@@ -419,45 +419,29 @@ export default function (pi: ExtensionAPI) {
 			}
 			const v2List = grantsV2.listGrantedRolesV2(p.id, p.name);
 			for (const id of v2List.roles) {
-				const src = v2List.sourceByRole[id] === "gitops" ? "infra/agents" : "pi-grants.json";
-				let state = `v2 (${src})`;
+				let state = "openshell (infra/agents)";
 				try {
 					const resolved = grantsV2.verifyRoleGrantV2(p.id, p.name, id);
-					state = `v2 (${src}): ${resolved.permissions.map((x) => x.name).join(", ") || "none"}`;
+					state = `openshell (infra/agents): ${resolved.permissions.map((x) => x.name).join(", ") || "none"}`;
 				} catch (e) {
-					state = `v2 (${src}) INVALID: ${(e as Error).message}`;
+					state = `openshell (infra/agents) invalid: ${(e as Error).message}`;
 				}
 				lines.push(`${id}: ${state}`);
 			}
-			if (!g?.roles.length && !v2List.roles.length) lines.push("No roles granted. Use agent-grant or /project grant <repo>/<role>");
+			if (!g?.roles.length && !v2List.roles.length) lines.push("No roles granted. Use `writ grant` (openshell) or `/project grant <repo>/<role>` (v1).");
 			ctx.ui.notify(lines.join("\n"), problem ? "warning" : "info");
 		},
 		async grant(arg, ctx) {
 			const p = requireProject();
 			const [id, ...rest] = arg.split(/\s+/).filter(Boolean);
-			if (!id) throw new Error("Usage: /project grant <repo>/<role> [--default | <perm>...]");
+			if (!id) throw new Error("Usage: /project grant <repo>/<role> [--default]");
 			validateRoleId(id);
 			const roleDef = loadRole(p, id); // must exist on origin
 			if (Array.isArray(roleDef.wants)) {
-				if (process.env.PI_ROLE) throw new Error("Role runs can't change grants.");
-				if (!(await ensureTrustAnchor(ctx))) return;
-				const catalog = grantsV2.loadPermissions();
-				const chosen = rest.filter((f) => !f.startsWith("--"));
-				const permNames = chosen.length ? chosen : roleDef.wants;
-				const pinned = permNames.map((name) => {
-					const def = catalog.get(name);
-					if (!def) throw new Error(`Unknown permission "${name}" (not found in ${grantsV2.permissionsDir()})`);
-					return grantsV2.pinPermission(def);
-				});
-				const g2 = grantsV2.readGrantsV2();
-				const cur = g2.projects[p.id] ?? { name: p.name, roles: {} };
-				cur.name = p.name;
-				cur.roles[id] = pinned;
-				g2.projects[p.id] = cur;
-				grantsV2.saveSignedGrantsV2(g2);
-				refresh(ctx);
-				ctx.ui.notify(`Granted v2 ${id} to ${p.name}: ${permNames.join(", ") || "(none)"}`, "info");
-				return;
+				const perms = roleDef.wants.length ? roleDef.wants.join(" ") : "<perm>";
+				throw new Error(
+					`${id} is an openshell role; manage grants via GitOps in infra/agents/ (e.g. \`writ grant ${p.name} ${id} ${perms} --pr\`).`,
+				);
 			}
 			const g = await editableGrants(ctx);
 			if (!g) return;
@@ -499,49 +483,12 @@ export default function (pi: ExtensionAPI) {
 		async sign(_arg, ctx) {
 			const g = await editableGrants(ctx, { reviewed: true });
 			if (!g) return;
-			const g2 = grantsV2.readGrantsV2();
-			const catalog = grantsV2.loadPermissions();
-			const lines: string[] = [];
-			const v1Projects = Object.values(g.projects);
-			if (v1Projects.length || Object.keys(g.sources).length) {
-				lines.push("v1 grants (pi-roles.json):");
-				for (const x of v1Projects) {
-					lines.push(`  ${x.name}: ${x.roles.join(", ") || "no roles"}${x.default ? ` (default ${x.default})` : ""}${x.sandbox ? ", sandbox on" : ""}`);
-				}
-				for (const [id, src] of Object.entries(g.sources)) {
-					lines.push(`  ${id} sources: ${Object.entries(src).map(([k, v]) => `${k}=${v.startsWith("value:") ? v : v.split(":")[0]}`).join(", ")}`);
-				}
-			}
-			const v2Entries = Object.entries(g2.projects);
-			if (v2Entries.length) {
-				lines.push("v2 grants (pi-grants.json):");
-				const byId = new Map(listProjects().map((p) => [p.id, p]));
-				for (const [pid, projGrant] of v2Entries) {
-					const proj = byId.get(pid);
-					for (const [roleId, pinned] of Object.entries(projGrant.roles)) {
-						let wants: string[] = [];
-						if (proj) {
-							try {
-								wants = loadRole(proj, roleId, { fetch: false }).wants ?? [];
-							} catch {}
-						}
-						const diff = grantsV2.diffRoleGrantV2(roleId, wants, pinned, catalog);
-						const notes: string[] = [];
-						if (diff.missing.length) notes.push(`missing wants: ${diff.missing.join(", ")}`);
-						if (diff.changed.length) notes.push(`changed: ${diff.changed.map((c) => `${c.name} (${c.reason})`).join(", ")}`);
-						lines.push(`  ${projGrant.name} / ${roleId}: granted [${diff.granted.join(", ")}]${wants.length ? ` vs wants [${wants.join(", ")}]` : ""}${notes.length ? ` — ${notes.join("; ")}` : ""}`);
-						// Re-pin any changed permissions to their current catalog definitions on sign.
-						projGrant.roles[roleId] = diff.granted.map((name) => {
-							const def = catalog.get(name);
-							if (!def) throw new Error(`Cannot sign ${roleId}: permission "${name}" missing from ${grantsV2.permissionsDir()}`);
-							return grantsV2.pinPermission(def);
-						});
-					}
-				}
-			}
-			if (!(await ctx.ui.confirm("Sign role grants", `${lines.join("\n")}\n\nSign?`))) return;
-			if (v1Projects.length || Object.keys(g.sources).length || existsSync(roles.rolesFile())) saveSignedGrants(g);
-			if (v2Entries.length) grantsV2.saveSignedGrantsV2(g2);
+			const lines = [
+				...Object.values(g.projects).map((x) => `${x.name}: ${x.roles.join(", ") || "no roles"}${x.default ? ` (default ${x.default})` : ""}${x.sandbox ? ", sandbox on" : ""}`),
+				...Object.entries(g.sources).map(([id, src]) => `${id} sources: ${Object.entries(src).map(([k, v]) => `${k}=${v.startsWith("value:") ? v : v.split(":")[0]}`).join(", ")}`),
+			];
+			if (!(await ctx.ui.confirm("Sign role grants", `${lines.join("\n") || "(no grants)"}\n\nSign?`))) return;
+			saveSignedGrants(g);
 			refresh(ctx);
 			ctx.ui.notify("Grants signed.", "info");
 		},
