@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-// pi loads an extension with "@earendil-works/pi-ai" resolved to its extension view, the one that has `Type`.
 const view = new URL("../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/pi-ai-extension-view.js", import.meta.url).href;
 registerHooks({ resolve: (spec, context, next) => (spec === "@earendil-works/pi-ai" ? { url: view, shortCircuit: true } : next(spec, context)) });
 
@@ -16,13 +15,16 @@ const {
 	parseSimpleYaml,
 	permissionDigest,
 	pinPermission,
-	resolvePermissionForTarget,
 	verifyRoleGrantV2,
 } = await import("../src/grants-v2.ts");
 const {
-	buildDriverConfig,
+	acquireSandboxLock,
+	buildPermissionEnv,
 	buildSandboxPolicy,
 	createOpenShellRunner,
+	loadRunnerServiceUrls,
+	roleSandboxName,
+	sandboxSpecHash,
 } = await import("../src/openshell-runner.ts");
 type SandboxExecutionPlan = import("../src/openshell-runner.ts").SandboxExecutionPlan;
 const { registerRoleAgent } = await import("../src/role-agent.ts");
@@ -38,6 +40,8 @@ function setupEnv(t: test.TestContext) {
 		PI_ROLES_SIGNING_KEY: process.env.PI_ROLES_SIGNING_KEY,
 		AGENT_GRANTS_DIR: process.env.AGENT_GRANTS_DIR,
 		AGENT_GRANTS_LOCAL: process.env.AGENT_GRANTS_LOCAL,
+		OPENSHELL_RUNNER_STATE_DIR: process.env.OPENSHELL_RUNNER_STATE_DIR,
+		OPENSHELL_SERVICE_URLS_FILE: process.env.OPENSHELL_SERVICE_URLS_FILE,
 		PI_ROLE: process.env.PI_ROLE,
 	};
 	const key = join(root, "id_ed25519");
@@ -51,6 +55,8 @@ function setupEnv(t: test.TestContext) {
 	process.env.PI_ROLES_ALLOWED_SIGNERS = join(root, "allowed_signers");
 	process.env.PI_ROLES_SIGNING_KEY = key;
 	process.env.AGENT_GRANTS_DIR = agentsDir;
+	process.env.OPENSHELL_RUNNER_STATE_DIR = join(root, "runner-state");
+	process.env.OPENSHELL_SERVICE_URLS_FILE = join(root, "missing-service-urls.json");
 	delete process.env.AGENT_GRANTS_LOCAL;
 	delete process.env.PI_ROLE;
 
@@ -122,10 +128,11 @@ test("v2 grants: missing catalog, ungranted, bad pin, unknown permission, and ch
 		join(permsDir, "castaway-repo-read.yaml"),
 		[
 			"name: castaway-repo-read",
-			"mount:",
-			"  source: /Users/Shared/openshell-work/castaway",
-			"  target: /workspace/castaway",
-			"  access: read-only",
+			"egress:",
+			"  - host: api.github.com",
+			"    port: 443",
+			"    protocol: rest",
+			"    access: read-only",
 		].join("\n"),
 	);
 	writeFileSync(
@@ -133,28 +140,20 @@ test("v2 grants: missing catalog, ungranted, bad pin, unknown permission, and ch
 		[
 			"name: castaway-api-read",
 			"provider: castaway-api",
-			"egress:",
-			"  - host: host.openshell.internal",
-			"    port: 8080",
-			"    protocol: rest",
-			"    access: read-only",
 		].join("\n"),
 	);
 
-	// 1. Missing grants.json is refused.
 	assert.throws(
 		() => verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator"),
 		/no grants\.json found/i,
 	);
 
-	// 2. Ungranted role is refused.
 	writeGrants(agentsDir, { castaway: { roles: {} } });
 	assert.throws(
 		() => verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator"),
 		/not granted/i,
 	);
 
-	// Valid pinned grant verifies cleanly.
 	const catalog = loadPermissions(permsDir);
 	writeGrants(agentsDir, {
 		castaway: {
@@ -164,7 +163,6 @@ test("v2 grants: missing catalog, ungranted, bad pin, unknown permission, and ch
 	const ok = verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator");
 	assert.deepEqual(ok.permissions.map((p) => p.name), ["castaway-repo-read"]);
 
-	// 3. Invalid pin format is refused.
 	writeGrants(agentsDir, {
 		castaway: {
 			roles: { "castaway/castaway-operator": { permissions: ["castaway-repo-read@not-a-sha"] } },
@@ -175,7 +173,6 @@ test("v2 grants: missing catalog, ungranted, bad pin, unknown permission, and ch
 		/invalid pinned permission/i,
 	);
 
-	// Restore valid pin, then mutate the permission file without re-pinning.
 	writeGrants(agentsDir, {
 		castaway: {
 			roles: { "castaway/castaway-operator": { permissions: [pinPermission(catalog.get("castaway-repo-read")!)] } },
@@ -185,10 +182,11 @@ test("v2 grants: missing catalog, ungranted, bad pin, unknown permission, and ch
 		join(permsDir, "castaway-repo-read.yaml"),
 		[
 			"name: castaway-repo-read",
-			"mount:",
-			"  source: /Users/Shared/openshell-work/castaway",
-			"  target: /workspace/castaway",
-			"  access: read-write",
+			"egress:",
+			"  - host: api.github.com",
+			"    port: 443",
+			"    protocol: rest",
+			"    access: read-write",
 		].join("\n"),
 	);
 	assert.throws(
@@ -196,20 +194,38 @@ test("v2 grants: missing catalog, ungranted, bad pin, unknown permission, and ch
 		/changed since pinning/i,
 	);
 
-	// Re-pinning with updated digest succeeds.
 	const updatedCatalog = loadPermissions(permsDir);
 	writeGrants(agentsDir, {
 		castaway: {
 			roles: { "castaway/castaway-operator": { permissions: [pinPermission(updatedCatalog.get("castaway-repo-read")!)] } },
 		},
 	});
-	assert.equal(verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator").permissions[0]?.mounts[0]?.access, "read-write");
+	assert.equal(verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator").permissions[0]?.egress[0]?.access, "read-write");
 
-	// Unknown permission in grant is refused.
 	rmSync(join(permsDir, "castaway-repo-read.yaml"));
 	assert.throws(
 		() => verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator"),
 		/unknown permission/i,
+	);
+});
+
+test("v2 grants: runner-agnostic schema rejects mac/web blocks, mounts, and access+rules conflict", () => {
+	assert.throws(() => normalizePermission({ name: "p", mac: { providers: ["a"] } }, "p"), /mac\/web/);
+	assert.throws(() => normalizePermission({ name: "p", web: { providers: ["a"] } }, "p"), /mac\/web/);
+	assert.throws(
+		() => normalizePermission({ name: "p", mounts: [{ source: "/a", target: "/b" }] }, "p"),
+		/bind mounts/,
+	);
+	assert.throws(
+		() =>
+			normalizePermission(
+				{
+					name: "p",
+					egress: [{ host: "github.com", port: 443, access: "read-only", rules: [{ method: "GET", path: "/" }] }],
+				},
+				"p",
+			),
+		/both access and rules/,
 	);
 });
 
@@ -228,14 +244,13 @@ test("v2 grants: git-backed catalog reads origin/main by default and ignores dir
 
 	const gitAgents = join(infraRepo, "agents");
 	mkdirSync(join(gitAgents, "permissions"), { recursive: true });
-	const repoYaml = "name: castaway-repo-read\nmount:\n  source: /Users/Shared/openshell-work/castaway\n  target: /workspace/castaway\n  access: read-only\n";
-	const apiYaml = "name: castaway-api-read\nprovider: castaway-api\negress:\n  - host: host.openshell.internal\n    port: 8080\n    protocol: rest\n    access: read-only\n";
+	const repoYaml = "name: castaway-repo-read\negress:\n  - host: api.github.com\n    port: 443\n    protocol: rest\n    access: read-only\n";
+	const apiYaml = "name: castaway-api-read\nproviders:\n  - castaway-api\n";
 	writeFileSync(join(gitAgents, "permissions", "castaway-repo-read.yaml"), repoYaml);
 	writeFileSync(join(gitAgents, "permissions", "castaway-api-read.yaml"), apiYaml);
 	const repoDef = normalizePermission(parseSimpleYaml(repoYaml), "castaway-repo-read");
 	const apiDef = normalizePermission(parseSimpleYaml(apiYaml), "castaway-api-read");
 
-	// Push only castaway-repo-read to origin/main.
 	writeGrants(gitAgents, {
 		castaway: { roles: { "castaway/castaway-operator": { permissions: [pinPermission(repoDef)] } } },
 	});
@@ -243,19 +258,16 @@ test("v2 grants: git-backed catalog reads origin/main by default and ignores dir
 	execFileSync("git", ["-C", infraRepo, "commit", "-m", "initial grants"], { stdio: "ignore" });
 	execFileSync("git", ["-C", infraRepo, "push", "-u", "origin", "main"], { stdio: "ignore" });
 
-	// Locally widen grants.json without pushing to origin/main.
 	writeGrants(gitAgents, {
 		castaway: {
 			roles: { "castaway/castaway-operator": { permissions: [pinPermission(repoDef), pinPermission(apiDef)] } },
 		},
 	});
 
-	// Default read sees only origin/main (ignores dirty local widening).
 	const fromOrigin = verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator", { agentsDir: gitAgents });
 	assert.deepEqual(fromOrigin.permissions.map((p) => p.name), ["castaway-repo-read"]);
 	assert.match(fromOrigin.origin, /^origin\/main:/);
 
-	// Explicit local: true reads working tree.
 	const fromLocal = verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator", {
 		agentsDir: gitAgents,
 		local: true,
@@ -263,7 +275,7 @@ test("v2 grants: git-backed catalog reads origin/main by default and ignores dir
 	assert.deepEqual(fromLocal.permissions.map((p) => p.name), ["castaway-repo-read", "castaway-api-read"]);
 });
 
-test("v2 grants: role lacking a wanted permission runs strictly with what is granted", async (t) => {
+test("v2 grants: role lacking a wanted permission runs strictly with what is granted and uses deterministic persistent sandbox name", async (t) => {
 	const { root, agentsDir, permsDir } = setupEnv(t);
 	const project = makeProjectWithRoles(root, {
 		"castaway-operator": { description: "reads castaway", wants: ["castaway-repo-read", "castaway-api-read"] },
@@ -271,12 +283,24 @@ test("v2 grants: role lacking a wanted permission runs strictly with what is gra
 
 	writeFileSync(
 		join(permsDir, "castaway-repo-read.yaml"),
-		"name: castaway-repo-read\nmount:\n  source: /Users/Shared/openshell-work/castaway\n  target: /workspace/castaway\n  access: read-only\n",
+		[
+			"name: castaway-repo-read",
+			"egress:",
+			"  - host: github.com",
+			"    port: 443",
+			"    protocol: rest",
+			"    rules:",
+			"      - method: GET",
+			"        path: /bry-guy/castaway.git/**",
+			"      - method: POST",
+			"        path: /bry-guy/castaway.git/git-upload-pack",
+			"    binaries:",
+			"      - /usr/bin/git",
+			"environment:",
+			"  CASTAWAY_REPO: bry-guy/castaway",
+		].join("\n"),
 	);
-	writeFileSync(
-		join(permsDir, "castaway-api-read.yaml"),
-		"name: castaway-api-read\nprovider: castaway-api\negress:\n  - host: host.openshell.internal\n    port: 8080\n    protocol: rest\n    access: read-only\n",
-	);
+	writeFileSync(join(permsDir, "castaway-api-read.yaml"), "name: castaway-api-read\nprovider: castaway-api\n");
 
 	const catalog = loadPermissions(permsDir);
 	writeGrants(agentsDir, {
@@ -301,9 +325,14 @@ test("v2 grants: role lacking a wanted permission runs strictly with what is gra
 	});
 	assert.equal(res.status, "done");
 	assert.equal(plans.length, 1);
+	assert.equal(plans[0]!.sandboxName, roleSandboxName("castaway", "castaway/castaway-operator"));
+	assert.ok(plans[0]!.sandboxName.length <= 19);
+	assert.equal(plans[0]!.specHash.length, 16);
 	assert.deepEqual(plans[0]!.providers, ["pi-web-anthropic"]);
-	assert.doesNotMatch(plans[0]!.policyYaml, /host\.openshell\.internal/);
-	assert.match(plans[0]!.driverConfigJson!, /\/Users\/Shared\/openshell-work\/castaway/);
+	assert.match(plans[0]!.policyYaml, /method: POST/);
+	assert.match(plans[0]!.policyYaml, /\/bry-guy\/castaway\.git\/git-upload-pack/);
+	assert.equal(plans[0]!.environment.CASTAWAY_REPO, "bry-guy/castaway");
+	assert.equal(plans[0]!.environment.CASTAWAY_API_URL, undefined);
 });
 
 test("v1 role still runs through pi-background while v2 role runs through OpenShell runner; no nesting; no background/followUp; serialized", async (t) => {
@@ -313,17 +342,12 @@ test("v1 role still runs through pi-background while v2 role runs through OpenSh
 		"v2-op": { description: "new v2 role", wants: ["castaway-api-read"] },
 	});
 
-	writeFileSync(
-		join(permsDir, "castaway-api-read.yaml"),
-		"name: castaway-api-read\nprovider: castaway-api\negress:\n  - host: host.openshell.internal\n    port: 8080\n    protocol: rest\n    access: read-only\n",
-	);
+	writeFileSync(join(permsDir, "castaway-api-read.yaml"), "name: castaway-api-read\nprovider: castaway-api\n");
 
-	// Grant v1 role in pi-roles.json
 	saveSignedGrants({
 		projects: { [project.id]: { name: project.name, roles: ["castaway/v1-dev"] } },
 		sources: {},
 	});
-	// Grant v2 role in GitOps agents/grants.json
 	const catalog = loadPermissions(permsDir);
 	writeGrants(agentsDir, {
 		castaway: { roles: { "castaway/v2-op": { permissions: [pinPermission(catalog.get("castaway-api-read")!)] } } },
@@ -361,13 +385,11 @@ test("v1 role still runs through pi-background while v2 role runs through OpenSh
 		sessionManager: { getSessionFile: () => "/tmp/parent.jsonl", getSessionId: () => "parent", getEntries: () => [] },
 	};
 
-	// v1 role falls through OpenShell runner to pi-background.
 	const r1 = await tool.execute("1", { role: "castaway/v1-dev", task: "do v1", background: true }, undefined, undefined, ctx);
 	assert.equal(bgCalls.length, 1);
 	assert.equal(openshellPlans.length, 0);
 	assert.match(r1.content[0].text, /Started castaway\/v1-dev/);
 
-	// v2 role goes to OpenShell runner (and refuses background/followUp).
 	await assert.rejects(
 		() => tool.execute("2", { role: "castaway/v2-op", task: "bg", background: true }, undefined, undefined, ctx),
 		/does not support background/i,
@@ -377,7 +399,6 @@ test("v1 role still runs through pi-background while v2 role runs through OpenSh
 		/can't send a role run another message/i,
 	);
 
-	// Concurrent v2 runs are serialized one at a time (#5902).
 	const [ra, rb] = await Promise.all([
 		tool.execute("4", { role: "castaway/v2-op", task: "run A" }, undefined, undefined, ctx),
 		tool.execute("5", { role: "castaway/v2-op", task: "run B" }, undefined, undefined, ctx),
@@ -386,9 +407,8 @@ test("v1 role still runs through pi-background while v2 role runs through OpenSh
 	assert.equal(rb.content[0].text, "ok-v2");
 	assert.equal(maxActive, 1);
 	assert.deepEqual(openshellPlans[0]!.providers, ["pi-web-anthropic", "castaway-api"]);
-	assert.match(openshellPlans[0]!.policyYaml, /access: read-only/);
+	assert.equal(openshellPlans[0]!.environment.CASTAWAY_API_URL, "http://host.openshell.internal:8080");
 
-	// No nesting: when PI_ROLE is set, role_agent refuses.
 	process.env.PI_ROLE = "castaway/v2-op";
 	await assert.rejects(
 		() => tool.execute("6", { role: "castaway/v2-op", task: "nested" }, undefined, undefined, ctx),
@@ -396,36 +416,58 @@ test("v1 role still runs through pi-background while v2 role runs through OpenSh
 	);
 });
 
-test("policy and driver config builders produce expected YAML and bind_mounts JSON", () => {
+test("policy builder, runner service URLs override, specHash stability, and sandbox lock", async (t) => {
+	const { root } = setupEnv(t);
 	const perms = [
 		{
 			name: "repo-ro",
 			providers: [],
-			egress: [],
-			mounts: [{ source: "/Users/Shared/openshell-work/castaway", target: "/workspace/castaway", access: "read-only" as const }],
+			egress: [
+				{
+					host: "github.com",
+					port: 443,
+					protocol: "rest" as const,
+					rules: [
+						{ method: "GET", path: "/bry-guy/castaway.git/**" },
+						{ method: "POST", path: "/bry-guy/castaway.git/git-upload-pack" },
+					],
+					binaries: ["/usr/bin/git"],
+				},
+			],
 		},
 		{
 			name: "api-ro",
 			providers: ["castaway-api"],
-			egress: [{ host: "host.openshell.internal", port: 8080, protocol: "rest" as const, access: "read-only" as const }],
-			mounts: [],
+			egress: [],
 		},
 	];
 	const yaml = buildSandboxPolicy(perms);
-	assert.match(yaml, /read_only:[\s\S]*- \/workspace\/castaway/);
-	assert.match(yaml, /host: host\.openshell\.internal/);
-	assert.match(yaml, /access: read-only/);
+	assert.match(yaml, /host: github\.com/);
+	assert.match(yaml, /method: GET/);
+	assert.match(yaml, /path: "\/bry-guy\/castaway\.git\/git-upload-pack"/);
 	assert.match(yaml, /enforcement: enforce/);
 
-	const cfg = JSON.parse(buildDriverConfig(perms)!);
-	assert.deepEqual(cfg, {
-		vm: {
-			mounts: [{ source: "/Users/Shared/openshell-work/castaway", target: "/workspace/castaway", read_only: true }],
-		},
-	});
+	const urlsFile = join(root, "service-urls.json");
+	writeFileSync(urlsFile, JSON.stringify({ "castaway-api": { CASTAWAY_API_URL: "http://127.0.0.1:9090" } }));
+	const urls = loadRunnerServiceUrls(urlsFile);
+	const env = buildPermissionEnv(perms, urls);
+	assert.equal(env.CASTAWAY_API_URL, "http://127.0.0.1:9090");
+
+	const h1 = sandboxSpecHash({ image: "img:1", providers: ["b", "a"], policyYaml: yaml });
+	const h2 = sandboxSpecHash({ image: "img:1", providers: ["a", "b"], policyYaml: yaml });
+	const h3 = sandboxSpecHash({ image: "img:2", providers: ["a", "b"], policyYaml: yaml });
+	assert.equal(h1, h2);
+	assert.notEqual(h1, h3);
+
+	const name = roleSandboxName("personal-finances", "personal-finances/finances-developer");
+	assert.ok(name.length <= 19);
+	assert.match(name, /^rl-[a-z0-9-]+$/);
+
+	const unlock = acquireSandboxLock(name);
+	unlock();
 });
 
-test("unified GitOps agents catalog: target-aware mac/web permissions, .agents/roles discovery, and fail-closed on web-only perm", async (t) => {
+test("unified GitOps agents catalog: .agents/roles discovery and YAML list with colon", async (t) => {
 	const { root } = setupEnv(t);
 	const project = createProject("castaway");
 	const origin = join(root, "origin-castaway.git");
@@ -443,104 +485,11 @@ test("unified GitOps agents catalog: target-aware mac/web permissions, .agents/r
 	execFileSync("git", ["-C", repo, "commit", "-m", "init"], { stdio: "ignore" });
 	execFileSync("git", ["-C", repo, "push", "-u", "origin", "main"], { stdio: "ignore" });
 
-	// Harness-agnostic .agents/roles/ is discovered automatically.
 	const role = loadRole(project, "castaway/castaway-operator", { fetch: false });
 	assert.deepEqual(role.wants, ["castaway-api-read", "castaway-repo-read"]);
 
-	// Create a unified agents/ directory with target-aware mac: / web: YAML permissions.
-	const agentsDir = join(root, "infra", "agents");
-	mkdirSync(join(agentsDir, "permissions"), { recursive: true });
-	const apiYaml = [
-		"name: castaway-api-read",
-		"providers:",
-		"  - castaway-api",
-		"web:",
-		"  egress:",
-		"    - host: castaway-web.castaway.svc.cluster.local",
-		"      port: 8080",
-		"      protocol: rest",
-		"      access: read-only",
-		"mac:",
-		"  egress:",
-		"    - host: host.openshell.internal",
-		"      port: 8080",
-		"      protocol: rest",
-		"      access: read-only",
-		"  environment:",
-		"    CASTAWAY_API_URL: http://host.openshell.internal:8080",
-	].join("\n");
-	const webOnlyYaml = [
-		"name: homelab-k8s-read",
-		"web:",
-		"  egress:",
-		"    - host: labrat-kube.openshell.svc.cluster.local",
-		"      port: 8001",
-		"      protocol: rest",
-		"      access: read-only",
-	].join("\n");
-	writeFileSync(join(agentsDir, "permissions", "castaway-api-read.yaml"), apiYaml);
-	writeFileSync(join(agentsDir, "permissions", "homelab-k8s-read.yaml"), webOnlyYaml);
-
-	const apiDef = normalizePermission(parseSimpleYaml(apiYaml), "castaway-api-read");
-	const webOnlyDef = normalizePermission(parseSimpleYaml(webOnlyYaml), "homelab-k8s-read");
-
-	// Target resolution: Mac gets host.openshell.internal + env; web-only fails closed on Mac.
-	const macResolved = resolvePermissionForTarget(apiDef, "mac");
-	assert.equal(macResolved.egress[0]?.host, "host.openshell.internal");
-	assert.equal(macResolved.environment.CASTAWAY_API_URL, "http://host.openshell.internal:8080");
-	assert.throws(() => resolvePermissionForTarget(webOnlyDef, "mac"), /defined for "web" only/);
-
-	// Write GitOps grants.json keyed by project name.
-	writeGrants(agentsDir, {
-		castaway: {
-			roles: {
-				"castaway/castaway-operator": { permissions: [pinPermission(apiDef)] },
-				"castaway/web-only-role": { permissions: [pinPermission(webOnlyDef)] },
-			},
-		},
-	});
-
-	// Runner executes using agentsDir, resolves mac: block, and passes environment.
-	const plans: SandboxExecutionPlan[] = [];
-	const runner = createOpenShellRunner({
-		agentsDir,
-		executor: async (plan) => {
-			plans.push(plan);
-			return { status: "done", text: "ok-gitops", isError: false };
-		},
-	});
-	const res = await runner.run({
-		project: project.name,
-		role: "castaway/castaway-operator",
-		msg: "check week 11",
-		name: "castaway-operator: check week 11",
-		cwd: ".",
-		session: "s-gitops",
-		background: false,
-	});
-	assert.equal(res.status, "done");
-	assert.equal(plans[0]?.project, "castaway");
-	assert.match(plans[0]!.policyYaml, /host\.openshell\.internal/);
-	assert.doesNotMatch(plans[0]!.policyYaml, /castaway-web\.castaway\.svc/);
-	assert.equal(plans[0]!.environment.CASTAWAY_API_URL, "http://host.openshell.internal:8080");
-
-	// Running a role granted a web-only permission fails closed on Mac.
-	await assert.rejects(
-		() =>
-			runner.run({
-				project: project.name,
-				role: "castaway/web-only-role",
-				msg: "k8s",
-				name: "web-only",
-				cwd: ".",
-				session: "s2",
-				background: false,
-			}),
-		/defined for "web" only/,
-	);
-
-	// List item with colon (e.g. npm:@pkg) parses as string, not YAML object.
 	const pkgParsed = parseSimpleYaml("name: p\npackages:\n  - npm:@gotgenes/pi-anthropic-auth@3.4.4\n");
 	assert.deepEqual(pkgParsed.packages, ["npm:@gotgenes/pi-anthropic-auth@3.4.4"]);
+	const apiDef = normalizePermission(parseSimpleYaml("name: castaway-api-read\nproviders:\n  - castaway-api\n"), "castaway-api-read");
 	assert.equal(permissionDigest(apiDef).length, 64);
 });
