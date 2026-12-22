@@ -95,7 +95,7 @@ test("every refusal comes before the host's runner: it is never asked to run", a
 	await assert.rejects(call(p.path, "app/admin"), /app\/admin is not granted to p\./);
 	await assert.rejects(call(p.path, "app/admin", { session: "/run.jsonl" }), /app\/admin is not granted to p\./);
 	// Granted, but origin's default branch has no such role file.
-	await assert.rejects(call(p.path, "app/ops"), /Role app\/ops: no \.pi\/roles\/ops\.json on /);
+	await assert.rejects(call(p.path, "app/ops"), /Role app\/ops: no \.agents\/roles\/ops\.json or \.pi\/roles\/ops\.json on /);
 	await assert.rejects(call(p.path, "app/dev", { cwd: ".." }), /cwd must be inside the project/);
 	// The same grants, no longer trusted: edited after signing, then not signed at all.
 	const file = JSON.parse(readFileSync(r.rolesFile(), "utf8"));

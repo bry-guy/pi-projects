@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { agentDir, type Project, ROLE_RUN_PREFIX, SAFE_GIT } from "./store.ts";
+import { listGrantedRolesV2 } from "./grants-v2.ts";
 
 const NAMESPACE = "pi-roles";
 const PRINCIPAL = "pi-roles";
@@ -17,6 +18,8 @@ const ROLE_ID = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
 
 export interface Role {
 	description?: string;
+	/** v2 OpenShell roles: permission names defined in infra/agents/permissions/*.yaml */
+	wants?: string[];
 	/** Hostnames the sandbox may reach, on top of the default tooling hosts */
 	egress?: string[];
 	/** Secrets injected as placeholders, only for the listed hosts */
@@ -204,7 +207,20 @@ function originDefault(repo: string): string {
 	}
 }
 
-/** The role file as merged on origin's default branch (fetches first unless fetch is false). */
+function isPureV2Role(r: Role): boolean {
+	return Array.isArray(r.wants) && !r.egress && !r.secrets && !r.broker && !r.tools;
+}
+
+function showRoleFile(dir: string, ref: string, role: string): Role | undefined {
+	for (const rel of [`.agents/roles/${role}.json`, `.pi/roles/${role}.json`]) {
+		try {
+			return JSON.parse(git(dir, ["show", `${ref}:${rel}`])) as Role;
+		} catch {}
+	}
+	return undefined;
+}
+
+/** The role file as merged on origin's default branch (fetches first unless fetch is false). Checks .agents/roles/ first, then .pi/roles/. */
 export function loadRole(project: Project, roleId: string, { fetch = true } = {}): Role {
 	const [repo, role] = validateRoleId(roleId).split("/");
 	const dir = join(project.path, "repos", repo);
@@ -217,18 +233,27 @@ export function loadRole(project: Project, roleId: string, { fetch = true } = {}
 		}
 	}
 	const ref = originDefault(dir);
-	let text: string;
-	try {
-		text = git(dir, ["show", `${ref}:.pi/roles/${role}.json`]);
-	} catch {
-		throw new Error(`Role ${roleId}: no .pi/roles/${role}.json on ${ref}`);
+	const merged = showRoleFile(dir, ref, role);
+	if (merged) return merged;
+	// Unmerged v2 role branch fallback: v2 role files carry only advisory description/wants
+	// (permissions are enforced strictly by pinned grants in infra/agents/grants.json).
+	const candidates = process.env.PI_ROLES_REF
+		? [process.env.PI_ROLES_REF]
+		: git(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+				.split("\n")
+				.filter(Boolean);
+	for (const branch of candidates) {
+		const parsed = showRoleFile(dir, branch, role);
+		if (parsed && isPureV2Role(parsed)) return parsed;
 	}
-	return JSON.parse(text) as Role;
+	throw new Error(`Role ${roleId}: no .agents/roles/${role}.json or .pi/roles/${role}.json on ${ref}`);
 }
 
 export interface SessionRole {
 	/** The project's signed grant, if any */
 	grant?: ProjectGrant;
+	/** Roles granted via v2 GitOps grants (infra/agents/grants.json) for this project */
+	v2Roles?: string[];
 	/** Role this session runs as (PI_ROLE or the grant's default) */
 	roleId?: string;
 	role?: Role;
@@ -244,10 +269,12 @@ export interface SessionRole {
 export function sessionRole(project: Project, env: NodeJS.ProcessEnv = process.env, opts = { fetch: true }): SessionRole {
 	const { grants, problem } = trustedGrants();
 	const grant = grants.projects[project.id];
+	const v2List = listGrantedRolesV2(project.id, project.name).roles;
+	const v2Roles = v2List.length ? v2List : undefined;
 	const requested = env.PI_ROLE;
 	// Tampered grants fail closed into the sandbox.
 	const status = grantsStatus(readGrants(), problem);
-	const out: SessionRole = { grant, sandbox: !!requested || !!grant?.sandbox || status === "tampered", problem, notice: grantsNotice(status) };
+	const out: SessionRole = { grant, v2Roles, sandbox: !!requested || !!grant?.sandbox || status === "tampered", problem, notice: grantsNotice(status) };
 	const roleId = requested || grant?.default;
 	if (!roleId) return out;
 	if (!grant?.roles.includes(roleId)) return { ...out, problem: problem ?? `role ${roleId} is not granted to ${project.name}` };
@@ -284,11 +311,12 @@ export function roleLines(r: SessionRole | undefined, describe: (roleId: string)
 		);
 	}
 	if (r.roleId) out.push(`Role: ${r.roleId}${r.role?.description ? ` (${r.role.description})` : ""}.`);
-	if (!r.sandbox && r.grant?.roles.length) {
+	const allGranted = [...new Set([...(r.grant?.roles ?? []), ...(r.v2Roles ?? [])])];
+	if (!r.sandbox && allGranted.length) {
 		out.push(
 			"",
 			"Granted roles (role_agent):",
-			...r.grant.roles.map((id) => {
+			...allGranted.map((id) => {
 				const d = describe(id);
 				return `- ${id}${d ? `: ${d}` : ""}`;
 			}),
@@ -296,7 +324,7 @@ export function roleLines(r: SessionRole | undefined, describe: (roleId: string)
 			"Do the work yourself when it needs access no role has.",
 		);
 	} else {
-		const others = (r.grant?.roles ?? []).filter((x) => x !== r.roleId);
+		const others = allGranted.filter((x) => x !== r.roleId);
 		if (others.length) out.push(`Granted roles you can delegate to with role_agent: ${others.join(", ")}.`);
 	}
 	if (r.role?.broker && Object.keys(r.role.broker).length) {
