@@ -1,12 +1,3 @@
-// Harness-agnostic OpenShell grants v2 and admin-defined permissions catalog.
-//
-// Reads strictly from the unified GitOps catalog (`infra/agents/` via AGENT_GRANTS_DIR or auto-detected infra repo):
-// - Permissions live in `<dir>/permissions/*.yaml` with shared fields and/or `mac:` / `web:` target blocks.
-// - Grants live in `<dir>/grants.json` keyed by project name (`projects.<name>.roles.<repo>/<role>`).
-// - When backed by a git checkout, reads from `origin/main` by default (works offline; prevents dirty local edits
-//   from silently widening grants) unless `AGENT_GRANTS_LOCAL=1` or `{ local: true }` is set.
-// - Every granted permission is pinned as `<name>@<sha256>` of its canonical normalized definition
-//   (identical algorithm to `infra/agents/verify.mjs` and `pi-web/workspaced/agent-grants.js`).
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
@@ -18,23 +9,22 @@ import { agentDir } from "./store.ts";
 const PERM_NAME = /^[a-z0-9][a-z0-9._:-]*$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const HTTP_METHOD = /^(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE)$/;
 const SAFE_GIT = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
 
-export type GrantTarget = "mac" | "web";
+export interface EgressHttpRule {
+	method: string;
+	path: string;
+}
 
 export interface EgressRule {
 	host: string;
 	port: number;
 	protocol: "rest" | "tcp";
-	access: "read-only" | "read-write" | "full";
+	access?: "read-only" | "read-write" | "full";
+	rules?: EgressHttpRule[];
 	binaries?: string[];
 	allowEncodedSlash?: boolean;
-}
-
-export interface MountRule {
-	source: string;
-	target: string;
-	access: "read-only" | "read-write";
 }
 
 export interface MiddlewareRule {
@@ -43,36 +33,13 @@ export interface MiddlewareRule {
 	config?: Record<string, unknown>;
 }
 
-export interface PermissionTargetBlock {
-	providers?: string[];
-	egress?: EgressRule[];
-	mounts?: MountRule[];
-	environment?: Record<string, string>;
-	packages?: string[];
-	middlewares?: MiddlewareRule[];
-	noop?: boolean;
-}
-
 export interface PermissionDef {
 	name: string;
 	providers: string[];
 	egress: EgressRule[];
-	mounts: MountRule[];
 	environment?: Record<string, string>;
 	packages?: string[];
 	middlewares?: MiddlewareRule[];
-	mac?: PermissionTargetBlock;
-	web?: PermissionTargetBlock;
-}
-
-export interface ResolvedPermissionDef {
-	name: string;
-	providers: string[];
-	egress: EgressRule[];
-	mounts: MountRule[];
-	environment: Record<string, string>;
-	packages: string[];
-	middlewares: MiddlewareRule[];
 }
 
 export interface RoleGrantSpec {
@@ -85,7 +52,6 @@ export type RoleGrantEntry = string[] | RoleGrantSpec;
 
 export interface ProjectGrantV2 {
 	name?: string;
-	/** roleId ("<repo>/<role>") -> pinned permission list or rich role grant spec */
 	roles: Record<string, RoleGrantEntry>;
 }
 
@@ -106,7 +72,6 @@ export interface VerifyGrantOpts {
 	local?: boolean;
 }
 
-/** Auto-detect the unified GitOps `infra/agents` directory. */
 export function defaultAgentsDir(): string | undefined {
 	if (process.env.AGENT_GRANTS_DIR) return process.env.AGENT_GRANTS_DIR;
 	const candidates = [
@@ -155,7 +120,6 @@ function gitHasOriginAgents(agentsDir: string): boolean {
 	return gitRun(info.root, ["cat-file", "-e", `${info.ref}:${info.rel}/grants.json`]) !== undefined;
 }
 
-/** Stable JSON (sorted keys) for deterministic hashing and signing. */
 export function canonicalJson(value: unknown): string {
 	const sort = (v: unknown): unknown =>
 		Array.isArray(v)
@@ -195,7 +159,6 @@ function parseScalar(raw: string): unknown {
 	return s;
 }
 
-/** Minimal strict YAML subset parser for permission definitions (objects, lists, scalars, `#` comments, JSON). */
 export function parseSimpleYaml(text: string): Record<string, unknown> {
 	const trimmed = text.trim();
 	if (!trimmed) return {};
@@ -297,17 +260,37 @@ function asArray<T>(v: T | T[] | undefined | null): T[] {
 	return Array.isArray(v) ? v : [v];
 }
 
-function normalizeTargetBlock(
-	raw: Record<string, unknown>,
-	name: string,
-	isTopLevel: boolean,
-): PermissionTargetBlock & { providers?: string[]; egress?: EgressRule[]; mounts?: MountRule[] } {
+function normalizeEgressRules(rawRules: unknown, name: string): EgressHttpRule[] {
+	return asArray(rawRules as Record<string, unknown> | Record<string, unknown>[] | undefined).map((r) => {
+		if (!r || typeof r !== "object") throw new Error(`Permission "${name}": invalid egress rule entry`);
+		const method = String(r.method ?? "").trim().toUpperCase();
+		const path = String(r.path ?? "").trim();
+		if (!HTTP_METHOD.test(method)) throw new Error(`Permission "${name}": unsupported egress rule method "${r.method}"`);
+		if (!path.startsWith("/")) throw new Error(`Permission "${name}": egress rule path must start with "/"`);
+		return { method, path };
+	});
+}
+
+export function normalizePermission(raw: Record<string, unknown>, fallbackName: string): PermissionDef {
+	const name = String(raw.name ?? fallbackName).trim();
+	if (!PERM_NAME.test(name)) throw new Error(`Invalid permission name "${name}"`);
+	if (raw.mac != null || raw.web != null) {
+		throw new Error(`Permission "${name}": runner-specific mac/web blocks are not allowed`);
+	}
+	if (raw.mount != null || raw.mounts != null) {
+		throw new Error(`Permission "${name}": host bind mounts are not allowed`);
+	}
+
 	const providers = [
-		...asArray(raw.provider as string | string[] | undefined),
-		...asArray(raw.providers as string | string[] | undefined),
-	]
-		.map((p) => String(p).trim())
-		.filter(Boolean);
+		...new Set(
+			[
+				...asArray(raw.provider as string | string[] | undefined),
+				...asArray(raw.providers as string | string[] | undefined),
+			]
+				.map((p) => String(p).trim())
+				.filter(Boolean),
+		),
+	].sort();
 
 	const egress: EgressRule[] = asArray(raw.egress as Record<string, unknown> | Record<string, unknown>[] | undefined).map((e) => {
 		if (!e || typeof e !== "object") throw new Error(`Permission "${name}": invalid egress entry`);
@@ -320,10 +303,19 @@ function normalizeTargetBlock(
 		if (protocol !== "rest" && protocol !== "tcp") {
 			throw new Error(`Permission "${name}": unsupported egress protocol "${protocol}"`);
 		}
-		const accessRaw = String(e.access ?? "read-only").trim();
-		const access = accessRaw === "read/write" ? "read-write" : accessRaw;
-		if (access !== "read-only" && access !== "read-write" && access !== "full") {
-			throw new Error(`Permission "${name}": unsupported egress access "${accessRaw}"`);
+		const rules = e.rules != null ? normalizeEgressRules(e.rules, name) : [];
+		if (rules.length) {
+			if (protocol !== "rest") throw new Error(`Permission "${name}": egress rules require protocol "rest"`);
+			if (e.access != null) throw new Error(`Permission "${name}": egress cannot set both access and rules`);
+		}
+		let access: "read-only" | "read-write" | "full" | undefined;
+		if (!rules.length) {
+			const accessRaw = String(e.access ?? "read-only").trim();
+			const normalized = accessRaw === "read/write" ? "read-write" : accessRaw;
+			if (normalized !== "read-only" && normalized !== "read-write" && normalized !== "full") {
+				throw new Error(`Permission "${name}": unsupported egress access "${accessRaw}"`);
+			}
+			access = normalized;
 		}
 		const binaries = asArray(e.binaries as string | string[] | undefined)
 			.map((b) => String(b).trim())
@@ -333,32 +325,10 @@ function normalizeTargetBlock(
 			host,
 			port,
 			protocol,
-			access,
+			...(rules.length ? { rules } : { access }),
 			...(binaries.length ? { binaries: [...new Set(binaries)].sort() } : {}),
 			...(allowEncodedSlash ? { allowEncodedSlash: true } : {}),
 		};
-	});
-
-	const mounts: MountRule[] = [
-		...asArray(raw.mount as Record<string, unknown> | Record<string, unknown>[] | undefined),
-		...asArray(raw.mounts as Record<string, unknown> | Record<string, unknown>[] | undefined),
-	].map((m) => {
-		if (!m || typeof m !== "object") throw new Error(`Permission "${name}": invalid mount entry`);
-		const source = String(m.source ?? m.path ?? "").trim();
-		if (!source.startsWith("/")) throw new Error(`Permission "${name}": mount source must be an absolute path`);
-		const target = String(m.target ?? `/workspace/${basename(source)}`).trim();
-		if (!target.startsWith("/")) throw new Error(`Permission "${name}": mount target must be an absolute path`);
-		const accessRaw =
-			m.readOnly === true || m.read_only === true
-				? "read-only"
-				: m.readOnly === false || m.read_only === false
-					? "read-write"
-					: String(m.access ?? "read-only").trim();
-		const access = accessRaw === "read/write" ? "read-write" : accessRaw;
-		if (access !== "read-only" && access !== "read-write") {
-			throw new Error(`Permission "${name}": unsupported mount access "${accessRaw}"`);
-		}
-		return { source, target, access };
 	});
 
 	let environment: Record<string, string> | undefined;
@@ -401,86 +371,26 @@ function normalizeTargetBlock(
 		};
 	});
 
-	const noop = raw.noop === true;
-
-	if (isTopLevel) {
-		return {
-			providers: [...new Set(providers)].sort(),
-			egress,
-			mounts,
-			...(environment ? { environment } : {}),
-			...(packages.length ? { packages } : {}),
-			...(middlewares.length ? { middlewares } : {}),
-		};
-	}
-
-	const block: PermissionTargetBlock = {};
-	if (providers.length) block.providers = [...new Set(providers)].sort();
-	if (egress.length) block.egress = egress;
-	if (mounts.length) block.mounts = mounts;
-	if (environment) block.environment = environment;
-	if (packages.length) block.packages = packages;
-	if (middlewares.length) block.middlewares = middlewares;
-	if (noop) block.noop = true;
-	if (!Object.keys(block).length) {
-		throw new Error(`Permission "${name}": empty target block (set noop: true if intentional)`);
-	}
-	return block;
-}
-
-export function normalizePermission(raw: Record<string, unknown>, fallbackName: string): PermissionDef {
-	const name = String(raw.name ?? fallbackName).trim();
-	if (!PERM_NAME.test(name)) throw new Error(`Invalid permission name "${name}"`);
-
-	const top = normalizeTargetBlock(raw, name, true);
-	const mac = raw.mac != null ? normalizeTargetBlock(raw.mac as Record<string, unknown>, name, false) : undefined;
-	const web = raw.web != null ? normalizeTargetBlock(raw.web as Record<string, unknown>, name, false) : undefined;
-
 	const hasAny =
-		(top.providers?.length ?? 0) > 0 ||
-		(top.egress?.length ?? 0) > 0 ||
-		(top.mounts?.length ?? 0) > 0 ||
-		Boolean(top.environment) ||
-		(top.packages?.length ?? 0) > 0 ||
-		(top.middlewares?.length ?? 0) > 0 ||
-		Boolean(mac) ||
-		Boolean(web);
+		providers.length > 0 ||
+		egress.length > 0 ||
+		Boolean(environment) ||
+		packages.length > 0 ||
+		middlewares.length > 0;
 	if (!hasAny) {
-		throw new Error(`Permission "${name}" must define at least one of provider, egress, or mount`);
+		throw new Error(`Permission "${name}" must define at least one capability`);
 	}
 
 	return {
 		name,
-		providers: top.providers ?? [],
-		egress: top.egress ?? [],
-		mounts: top.mounts ?? [],
-		...(top.environment ? { environment: top.environment } : {}),
-		...(top.packages?.length ? { packages: top.packages } : {}),
-		...(top.middlewares?.length ? { middlewares: top.middlewares } : {}),
-		...(mac ? { mac } : {}),
-		...(web ? { web } : {}),
+		providers,
+		egress,
+		...(environment ? { environment } : {}),
+		...(packages.length ? { packages } : {}),
+		...(middlewares.length ? { middlewares } : {}),
 	};
 }
 
-/** Resolve a target-aware permission into concrete rules for "mac" or "web". Fails closed if target is omitted on a target-scoped permission. */
-export function resolvePermissionForTarget(def: PermissionDef, target: GrantTarget): ResolvedPermissionDef {
-	const other: GrantTarget = target === "mac" ? "web" : "mac";
-	const block = def[target];
-	if (!block && def[other]) {
-		throw new Error(`Permission "${def.name}" is defined for "${other}" only and cannot run on "${target}"`);
-	}
-	return {
-		name: def.name,
-		providers: [...new Set([...def.providers, ...(block?.providers ?? [])])].sort(),
-		egress: [...def.egress, ...(block?.egress ?? [])],
-		mounts: [...def.mounts, ...(block?.mounts ?? [])],
-		environment: { ...(def.environment ?? {}), ...(block?.environment ?? {}) },
-		packages: [...new Set([...(def.packages ?? []), ...(block?.packages ?? [])])].sort(),
-		middlewares: [...(def.middlewares ?? []), ...(block?.middlewares ?? [])],
-	};
-}
-
-/** Deterministic SHA-256 hex digest of a normalized permission definition. */
 export function permissionDigest(def: PermissionDef): string {
 	return createHash("sha256").update(canonicalJson(def)).digest("hex");
 }
@@ -507,7 +417,6 @@ export function roleGrantPins(entry: RoleGrantEntry | undefined): string[] | und
 	return undefined;
 }
 
-/** Load all permission definitions from a filesystem directory (`*.yaml` / `*.yml`). */
 export function loadPermissions(dir: string): Map<string, PermissionDef> {
 	const map = new Map<string, PermissionDef>();
 	if (!existsSync(dir)) return map;
@@ -523,7 +432,6 @@ export function loadPermissions(dir: string): Map<string, PermissionDef> {
 	return map;
 }
 
-/** Load unified GitOps catalog + grants from `infra/agents` (reading from `origin/main` when git-backed unless `local` is true). */
 export function loadGitOpsAgents(
 	agentsDir: string,
 	{ local = process.env.AGENT_GRANTS_LOCAL === "1" } = {},
@@ -548,7 +456,6 @@ export function loadGitOpsAgents(
 			}
 			return { grants, catalog, origin: `${gitInfo.ref}:${gitInfo.rel}` };
 		}
-		// Repo exists but origin/main does not have agents/grants.json yet — do not silently read uncommitted worktree edits unless local=true.
 		return undefined;
 	}
 
@@ -571,7 +478,6 @@ function lookupProjectRoles(grants: GrantsV2File, projectId: string, projectName
 	return undefined;
 }
 
-/** List all v2 granted role IDs for a project from the GitOps `infra/agents` catalog. */
 export function listGrantedRolesV2(
 	projectId: string,
 	projectName: string,
@@ -589,7 +495,6 @@ export function listGrantedRolesV2(
 	}
 }
 
-/** True when GitOps `infra/agents/grants.json` has an entry for this project + role. */
 export function hasV2GrantEntry(
 	projectId: string,
 	roleId: string,
@@ -628,11 +533,6 @@ function verifyPinnedList(
 	return permissions;
 }
 
-/**
- * Verify role membership, permission existence, and pinned SHA-256 digests for a v2 OpenShell role run
- * from the unified GitOps `infra/agents` catalog.
- * Throws a plain error on any refusal (missing catalog, ungranted, unknown permission, or changed definition).
- */
 export function verifyRoleGrantV2(
 	projectId: string,
 	projectName: string,
