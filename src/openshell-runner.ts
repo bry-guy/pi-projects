@@ -1,9 +1,3 @@
-// Mac OpenShell role runner extension (openshell-mac-plan.md + unified infra/agents v2 catalog).
-//
-// Registers `Symbol.for("pi-role-runner.v1")` for v2-granted roles while handing v1 roles back to
-// pi-background / pi-mounts. Sandboxes start one at a time until NVIDIA/OpenShell#5902 is fixed.
-// When running inside Herdr (HERDR_ENV=1), mirrors live role output in a non-focus `🔒 <role>` tab
-// inside the matching project's Herdr workspace so sandboxed runs are visible in the sidebar.
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -12,10 +6,9 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+	canonicalJson,
 	hasV2GrantEntry,
 	type PermissionDef,
-	type ResolvedPermissionDef,
-	resolvePermissionForTarget,
 	verifyRoleGrantV2,
 } from "./grants-v2.ts";
 import type { HostRunner, WaitResult } from "./role-runs.ts";
@@ -28,10 +21,12 @@ const DEFAULT_IMAGE = "ghcr.io/bry-guy/pi-web:latest";
 const DEFAULT_MODEL_PROVIDER = "pi-web-anthropic";
 const DEFAULT_MODEL = "claude-haiku-4-5";
 const DEFAULT_BINARIES = ["/usr/local/bin/node", "/usr/bin/curl"];
+const MAX_SANDBOX_NAME = 19;
 
 const BASE_READ_ONLY = ["/usr", "/lib", "/proc", "/dev/urandom", "/app", "/etc", "/var/log", "/bin", "/sbin"];
 const BASE_READ_WRITE = ["/sandbox", "/tmp", "/dev/null"];
 const RESERVED_ENV = new Set([
+	"HOME",
 	"PI_ROLE",
 	"PI_CODING_AGENT_DIR",
 	"PI_ANTHROPIC_PLACEHOLDER_FILE",
@@ -40,8 +35,15 @@ const RESERVED_ENV = new Set([
 	"AGENT_ROLE",
 ]);
 
+export const DEFAULT_MAC_SERVICE_URLS: Record<string, Record<string, string>> = {
+	"castaway-api": {
+		CASTAWAY_API_URL: "http://host.openshell.internal:8080",
+	},
+};
+
 export interface SandboxExecutionPlan {
 	sandboxName: string;
+	specHash: string;
 	project: string;
 	image: string;
 	model: string;
@@ -49,10 +51,11 @@ export interface SandboxExecutionPlan {
 	providers: string[];
 	environment: Record<string, string>;
 	policyYaml: string;
-	driverConfigJson?: string;
 	role: string;
 	msg: string;
 	cwd: string;
+	ephemeral?: boolean;
+	fresh?: boolean;
 }
 
 export type SandboxExecutor = (
@@ -60,51 +63,59 @@ export type SandboxExecutor = (
 	opts: { signal?: AbortSignal; onUpdate?: (text: string) => void },
 ) => Promise<WaitResult>;
 
-type AnyPerm = PermissionDef | ResolvedPermissionDef;
-
-function ensureResolved(perms: AnyPerm[]): ResolvedPermissionDef[] {
-	return perms.map((p) =>
-		"mac" in p || "web" in p
-			? resolvePermissionForTarget(p as PermissionDef, "mac")
-			: {
-					name: p.name,
-					providers: p.providers,
-					egress: p.egress,
-					mounts: p.mounts,
-					environment: p.environment ?? {},
-					packages: p.packages ?? [],
-					middlewares: p.middlewares ?? [],
-				},
-	);
+export function roleSandboxName(project: string, roleId: string): string {
+	const hash = createHash("sha256").update(`${project}:${roleId}`).digest("hex").slice(0, 6);
+	const rawSlug = (roleId.split("/").pop() ?? roleId)
+		.toLowerCase()
+		.replace(/[^a-z0-9-]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	const maxSlug = MAX_SANDBOX_NAME - 3 - 1 - hash.length;
+	const slug = rawSlug.slice(0, maxSlug).replace(/-+$/, "");
+	return slug ? `rl-${slug}-${hash}` : `rl-${hash}`;
 }
 
-/** Build OpenShell policy YAML from a role's granted permissions (resolved for Mac). */
-export function buildSandboxPolicy(permissions: AnyPerm[]): string {
-	const resolved = ensureResolved(permissions);
-	const ro = [...BASE_READ_ONLY];
-	const rw = [...BASE_READ_WRITE];
-	for (const p of resolved) {
-		for (const m of p.mounts) {
-			if (m.access === "read-write") {
-				if (!rw.includes(m.target)) rw.push(m.target);
-			} else {
-				if (!ro.includes(m.target)) ro.push(m.target);
-			}
-		}
-	}
+export function sandboxSpecHash(spec: { image: string; providers: string[]; policyYaml: string }): string {
+	return createHash("sha256")
+		.update(canonicalJson({ image: spec.image, providers: [...spec.providers].sort(), policyYaml: spec.policyYaml }))
+		.digest("hex")
+		.slice(0, 16);
+}
 
+export function loadRunnerServiceUrls(filePath?: string): Record<string, Record<string, string>> {
+	const merged: Record<string, Record<string, string>> = {};
+	for (const [provider, vars] of Object.entries(DEFAULT_MAC_SERVICE_URLS)) {
+		merged[provider] = { ...vars };
+	}
+	const target = filePath ?? process.env.OPENSHELL_SERVICE_URLS_FILE ?? join(homedir(), ".config", "openshell", "service-urls.json");
+	if (!existsSync(target)) return merged;
+	const raw = JSON.parse(readFileSync(target, "utf8")) as unknown;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		throw new Error(`Invalid runner service URLs file ${target}: expected JSON object`);
+	}
+	for (const [provider, vars] of Object.entries(raw as Record<string, unknown>)) {
+		if (!vars || typeof vars !== "object" || Array.isArray(vars)) continue;
+		const clean: Record<string, string> = {};
+		for (const [k, v] of Object.entries(vars as Record<string, unknown>)) {
+			if (typeof v === "string") clean[k] = v;
+		}
+		merged[provider] = { ...(merged[provider] ?? {}), ...clean };
+	}
+	return merged;
+}
+
+export function buildSandboxPolicy(permissions: PermissionDef[]): string {
 	const lines: string[] = [
 		"version: 1",
 		"filesystem_policy:",
 		"  include_workdir: true",
 		"  read_only:",
-		...ro.map((p) => `    - ${p}`),
+		...BASE_READ_ONLY.map((p) => `    - ${p}`),
 		"  read_write:",
-		...rw.map((p) => `    - ${p}`),
+		...BASE_READ_WRITE.map((p) => `    - ${p}`),
 	];
 
-	const egressEntries: { name: string; rule: ResolvedPermissionDef["egress"][number] }[] = [];
-	for (const p of resolved) {
+	const egressEntries: { name: string; rule: PermissionDef["egress"][number] }[] = [];
+	for (const p of permissions) {
 		p.egress.forEach((rule, i) => {
 			const safe = p.name.replace(/[^a-z0-9_-]/gi, "_");
 			egressEntries.push({ name: egressEntries.length === 0 && i === 0 ? safe : `${safe}_${i}`, rule });
@@ -122,8 +133,20 @@ export function buildSandboxPolicy(permissions: AnyPerm[]): string {
 			lines.push(`        port: ${rule.port}`);
 			lines.push(`        protocol: ${rule.protocol}`);
 			if (rule.protocol === "rest") {
-				lines.push(`        access: ${rule.access}`);
 				lines.push("        enforcement: enforce");
+				if (rule.rules?.length) {
+					lines.push("        rules:");
+					for (const r of rule.rules) {
+						lines.push("          - allow:");
+						lines.push(`              method: ${r.method}`);
+						lines.push(`              path: ${JSON.stringify(r.path)}`);
+					}
+				} else {
+					lines.push(`        access: ${rule.access ?? "read-only"}`);
+				}
+				if (rule.allowEncodedSlash) {
+					lines.push("        allow_encoded_slash: true");
+				}
 			}
 			lines.push("    binaries:");
 			for (const b of bins) lines.push(`      - path: ${b}`);
@@ -133,28 +156,29 @@ export function buildSandboxPolicy(permissions: AnyPerm[]): string {
 	return `${lines.join("\n")}\n`;
 }
 
-/** Build a short role-context header describing granted mounts, endpoints, and providers. */
-export function buildWorkerContext(role: string, permissions: AnyPerm[]): string {
-	const resolved = ensureResolved(permissions);
-	const lines = [`You are running inside an isolated OpenShell VM sandbox as role "${role}".`];
-	const mounts = resolved.flatMap((p) => p.mounts);
-	if (mounts.length) {
-		lines.push("Mounted directories:");
-		for (const m of mounts) lines.push(`- ${m.target} (${m.access})`);
-	}
-	const egress = resolved.flatMap((p) => p.egress);
+export function buildWorkerContext(
+	role: string,
+	permissions: PermissionDef[],
+	environment: Record<string, string> = {},
+): string {
+	const lines = [
+		`You are running inside a persistent isolated OpenShell VM sandbox as role "${role}".`,
+		"Workspace directory: /sandbox (persists across runs; clone repos here).",
+	];
+	const egress = permissions.flatMap((p) => p.egress);
 	if (egress.length) {
 		lines.push("Allowed network endpoints:");
 		for (const e of egress) {
 			const scheme = e.port === 443 ? "https" : "http";
-			lines.push(`- ${scheme}://${e.host}:${e.port} (${e.protocol}, ${e.access})`);
+			const mode = e.rules?.length ? `${e.rules.length} HTTP rule(s)` : e.access ?? "read-only";
+			lines.push(`- ${scheme}://${e.host}:${e.port} (${e.protocol}, ${mode})`);
 		}
 	}
-	const envKeys = [...new Set(resolved.flatMap((p) => Object.keys(p.environment)))].sort();
+	const envKeys = [...new Set([...permissions.flatMap((p) => Object.keys(p.environment ?? {})), ...Object.keys(environment)])].sort();
 	if (envKeys.length) {
 		lines.push(`Configured environment variables: ${envKeys.join(", ")}.`);
 	}
-	const providers = [...new Set(resolved.flatMap((p) => p.providers))];
+	const providers = [...new Set(permissions.flatMap((p) => p.providers))];
 	if (providers.length) {
 		lines.push(
 			`Attached gateway providers: ${providers.join(", ")}. Provider credentials are injected by the host proxy via placeholder env vars (never print env vars containing placeholders).`,
@@ -163,26 +187,25 @@ export function buildWorkerContext(role: string, permissions: AnyPerm[]): string
 	return lines.join("\n");
 }
 
-/** Build VM driver bind-mount config JSON from a role's granted permissions. */
-export function buildDriverConfig(permissions: AnyPerm[]): string | undefined {
-	const resolved = ensureResolved(permissions);
-	const mounts = resolved.flatMap((p) =>
-		p.mounts.map((m) => ({
-			source: m.source,
-			target: m.target,
-			read_only: m.access === "read-only",
-		})),
-	);
-	if (!mounts.length) return undefined;
-	return JSON.stringify({ vm: { mounts } });
-}
-
-/** Merge environment maps from resolved permissions, blocking reserved runtime vars. */
-export function buildPermissionEnv(permissions: AnyPerm[]): Record<string, string> {
-	const resolved = ensureResolved(permissions);
+export function buildPermissionEnv(
+	permissions: PermissionDef[],
+	serviceUrls?: Record<string, Record<string, string>>,
+): Record<string, string> {
+	const urlMap = serviceUrls ?? loadRunnerServiceUrls();
 	const env: Record<string, string> = {};
-	for (const p of resolved) {
-		for (const [k, v] of Object.entries(p.environment)) {
+	const providers = [...new Set(permissions.flatMap((p) => p.providers))].sort();
+	for (const prov of providers) {
+		const vars = urlMap[prov];
+		if (!vars) continue;
+		for (const [k, v] of Object.entries(vars)) {
+			if (k.startsWith("OPENSHELL_") || RESERVED_ENV.has(k)) {
+				throw new Error(`Runner service URL for "${prov}": environment variable "${k}" is reserved`);
+			}
+			env[k] = v;
+		}
+	}
+	for (const p of permissions) {
+		for (const [k, v] of Object.entries(p.environment ?? {})) {
 			if (k.startsWith("OPENSHELL_") || RESERVED_ENV.has(k)) {
 				throw new Error(`Permission "${p.name}": environment variable "${k}" is reserved`);
 			}
@@ -192,7 +215,6 @@ export function buildPermissionEnv(permissions: AnyPerm[]): Record<string, strin
 	return env;
 }
 
-/** Sync current Anthropic OAuth access token from `~/.pi/agent/auth.json` into OpenShell provider when changed (never logs token). */
 export async function syncAnthropicProvider(modelProvider: string): Promise<void> {
 	if (modelProvider !== DEFAULT_MODEL_PROVIDER || process.env.PI_OPENSHELL_SKIP_AUTH_SYNC === "1") return;
 	const authPath = join(agentDir(), "auth.json");
@@ -214,16 +236,208 @@ export async function syncAnthropicProvider(modelProvider: string): Promise<void
 	} catch {}
 
 	try {
-		// Pass token via env lookup (`--credential access_token`) so it never appears in argv/ps.
 		await execFileAsync("openshell", ["provider", "update", modelProvider, "--credential", "access_token"], {
 			timeout: 15_000,
 			env: { ...process.env, access_token: token },
 		});
 		mkdirSync(cacheDir, { recursive: true });
 		writeFileSync(hashFile, `${digest}\n`, { mode: 0o600 });
+	} catch {}
+}
+
+function runnerStateDir(): string {
+	return process.env.OPENSHELL_RUNNER_STATE_DIR || join(homedir(), ".local", "state", "openshell-runner");
+}
+
+function sandboxStateFile(sandboxName: string): string {
+	return join(runnerStateDir(), "sandboxes", `${sandboxName}.json`);
+}
+
+function sandboxLockFile(sandboxName: string): string {
+	return join(runnerStateDir(), "locks", `${sandboxName}.lock`);
+}
+
+function readSandboxState(sandboxName: string): { specHash?: string } | undefined {
+	const file = sandboxStateFile(sandboxName);
+	if (!existsSync(file)) return undefined;
+	try {
+		return JSON.parse(readFileSync(file, "utf8")) as { specHash?: string };
 	} catch {
-		// Best-effort: let sandbox run proceed (or surface its own auth error if expired).
+		return undefined;
 	}
+}
+
+function writeSandboxState(sandboxName: string, data: Record<string, unknown>): void {
+	const file = sandboxStateFile(sandboxName);
+	mkdirSync(join(runnerStateDir(), "sandboxes"), { recursive: true });
+	writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+}
+
+function removeSandboxState(sandboxName: string): void {
+	try {
+		rmSync(sandboxStateFile(sandboxName), { force: true });
+	} catch {}
+}
+
+function isPidAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export function acquireSandboxLock(sandboxName: string): () => void {
+	const dir = join(runnerStateDir(), "locks");
+	mkdirSync(dir, { recursive: true });
+	const lock = sandboxLockFile(sandboxName);
+	if (existsSync(lock)) {
+		try {
+			const existing = JSON.parse(readFileSync(lock, "utf8")) as { pid?: number };
+			if (existing?.pid && existing.pid !== process.pid && isPidAlive(existing.pid)) {
+				throw new Error(
+					`OpenShell sandbox ${sandboxName} is currently in use by pid ${existing.pid} (pass --ephemeral to run a separate throwaway sandbox).`,
+				);
+			}
+		} catch (e) {
+			if (e instanceof Error && e.message.includes("currently in use")) throw e;
+		}
+	}
+	writeFileSync(lock, `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+	return () => {
+		try {
+			if (existsSync(lock)) {
+				const cur = JSON.parse(readFileSync(lock, "utf8")) as { pid?: number };
+				if (cur?.pid === process.pid) rmSync(lock, { force: true });
+			}
+		} catch {}
+	};
+}
+
+export interface SandboxListItem {
+	name: string;
+	phase: string;
+}
+
+export async function listLocalSandboxes(): Promise<SandboxListItem[]> {
+	const { stdout } = await execFileAsync("openshell", ["sandbox", "list", "-o", "json"], { timeout: 10_000 });
+	const parsed = JSON.parse(stdout || "{}") as { sandboxes?: Array<{ name?: string; phase?: string }> };
+	return (parsed.sandboxes ?? [])
+		.filter((s) => typeof s?.name === "string")
+		.map((s) => ({ name: s.name!, phase: String(s.phase ?? "") }));
+}
+
+export async function waitForSandboxReady(name: string, signal?: AbortSignal, timeoutMs = 90_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (signal?.aborted) throw new Error("Aborted while waiting for OpenShell sandbox");
+		try {
+			const list = await listLocalSandboxes();
+			const entry = list.find((s) => s.name === name);
+			if (entry?.phase === "Ready") return;
+			if (entry?.phase === "Error") throw new Error(`OpenShell sandbox ${name} entered Error phase`);
+		} catch (e) {
+			if (e instanceof Error && e.message.includes("Error phase")) throw e;
+		}
+		await new Promise((r) => setTimeout(r, 500));
+	}
+	throw new Error(`Timed out waiting for OpenShell sandbox ${name} to become Ready`);
+}
+
+export interface EnsureSandboxOpts {
+	sandboxName: string;
+	project: string;
+	role: string;
+	image: string;
+	providers: string[];
+	policyYaml: string;
+	specHash: string;
+	fresh?: boolean;
+	ephemeral?: boolean;
+	signal?: AbortSignal;
+	onStatus?: (msg: string) => void;
+}
+
+export async function ensurePersistentSandbox(opts: EnsureSandboxOpts): Promise<{ action: "created" | "started" | "reused" }> {
+	const list = await listLocalSandboxes();
+	const existing = list.find((s) => s.name === opts.sandboxName);
+	const saved = readSandboxState(opts.sandboxName);
+	const specChanged = !saved || saved.specHash !== opts.specHash;
+
+	if (existing && (opts.fresh || opts.ephemeral || existing.phase === "Error" || specChanged)) {
+		opts.onStatus?.(`Recreating OpenShell sandbox ${opts.sandboxName} (${opts.fresh ? "fresh" : existing.phase === "Error" ? "error" : "spec changed"})…`);
+		await execFileAsync("openshell", ["sandbox", "delete", opts.sandboxName], { timeout: 30_000 }).catch(() => {});
+		removeSandboxState(opts.sandboxName);
+	} else if (existing) {
+		if (existing.phase === "Ready") {
+			opts.onStatus?.(`Reusing running OpenShell sandbox ${opts.sandboxName}…`);
+			return { action: "reused" };
+		}
+		if (existing.phase === "Suspended" || existing.phase === "Suspending") {
+			opts.onStatus?.(`Resuming OpenShell sandbox ${opts.sandboxName}…`);
+			await execFileAsync("openshell", ["sandbox", "resume", opts.sandboxName], { timeout: 60_000 });
+			await waitForSandboxReady(opts.sandboxName, opts.signal);
+			return { action: "started" };
+		}
+		opts.onStatus?.(`Starting persistent OpenShell sandbox ${opts.sandboxName}…`);
+		await execFileAsync("openshell", ["sandbox", "start", opts.sandboxName], { timeout: 60_000 });
+		await waitForSandboxReady(opts.sandboxName, opts.signal);
+		return { action: "started" };
+	}
+
+	const dir = mkdtempSync(join(tmpdir(), "pi-openshell-pol-"));
+	const policyFile = join(dir, "policy.yaml");
+	writeFileSync(policyFile, opts.policyYaml, { mode: 0o600 });
+	try {
+		const createArgs = [
+			"sandbox",
+			"create",
+			"--name",
+			opts.sandboxName,
+			"--from",
+			opts.image,
+			"--policy",
+			policyFile,
+			"--detach",
+			"--no-tty",
+			"--no-auto-providers",
+			"--restart-policy",
+			"never",
+		];
+		for (const prov of opts.providers) createArgs.push("--provider", prov);
+		createArgs.push("--", "/bin/sh", "-c", "sleep 86400");
+
+		opts.onStatus?.(`Creating OpenShell sandbox ${opts.sandboxName}…`);
+		await execFileAsync("openshell", createArgs, { timeout: 120_000 });
+		await waitForSandboxReady(opts.sandboxName, opts.signal);
+		if (!opts.ephemeral) {
+			writeSandboxState(opts.sandboxName, {
+				sandboxName: opts.sandboxName,
+				project: opts.project,
+				role: opts.role,
+				specHash: opts.specHash,
+				image: opts.image,
+				providers: opts.providers,
+				updatedAt: new Date().toISOString(),
+			});
+		}
+		return { action: "created" };
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+export async function stopPersistentSandbox(sandboxName: string): Promise<void> {
+	await execFileAsync("openshell", ["sandbox", "stop", sandboxName], { timeout: 30_000 });
+}
+
+export async function resetPersistentSandbox(project: string, roleId: string): Promise<string> {
+	const name = roleSandboxName(project, roleId);
+	await execFileAsync("openshell", ["sandbox", "delete", name], { timeout: 30_000 }).catch(() => {});
+	removeSandboxState(name);
+	return name;
 }
 
 async function herdrJson(args: string[]): Promise<any> {
@@ -233,10 +447,9 @@ async function herdrJson(args: string[]): Promise<any> {
 
 interface HerdrRoleViewer {
 	log(line: string): void;
-	finish(ok: boolean, elapsedSec: number): Promise<void>;
+	finish(ok: boolean, elapsedSec: number, disposition: string): Promise<void>;
 }
 
-/** Best-effort non-focus Herdr tab streaming a live sandboxed role run under its project workspace. */
 async function openHerdrRoleViewer(plan: SandboxExecutionPlan, logFile: string, doneFile: string): Promise<HerdrRoleViewer> {
 	const noop: HerdrRoleViewer = {
 		log(line) {
@@ -314,11 +527,11 @@ async function openHerdrRoleViewer(plan: SandboxExecutionPlan, logFile: string, 
 				appendFileSync(logFile, line);
 			} catch {}
 		},
-		async finish(ok, elapsedSec) {
+		async finish(ok, elapsedSec, disposition) {
 			try {
 				writeFileSync(
 					doneFile,
-					`${ok ? "✓ Done" : "✗ Error"} in ${elapsedSec.toFixed(1)}s · sandbox ${plan.sandboxName} deleted`,
+					`${ok ? "✓ Done" : "✗ Error"} in ${elapsedSec.toFixed(1)}s · sandbox ${plan.sandboxName} ${disposition}`,
 				);
 			} catch {}
 			if (paneId) {
@@ -342,58 +555,39 @@ async function openHerdrRoleViewer(plan: SandboxExecutionPlan, logFile: string, 
 	};
 }
 
-async function waitForSandboxReady(name: string, signal?: AbortSignal, timeoutMs = 60_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
-		if (signal?.aborted) throw new Error("Aborted while waiting for OpenShell sandbox");
-		try {
-			const { stdout } = await execFileAsync("openshell", ["sandbox", "list"], { timeout: 10_000 });
-			if (stdout.split("\n").some((line) => line.includes(name) && line.includes("Ready"))) return;
-		} catch {}
-		await new Promise((r) => setTimeout(r, 500));
-	}
-	throw new Error(`Timed out waiting for OpenShell sandbox ${name} to become Ready`);
-}
-
-/** Default executor: runs `openshell sandbox create` + `exec` + `delete` on the local Mac gateway. */
 export const defaultSandboxExecutor: SandboxExecutor = async (plan, { signal, onUpdate }) => {
 	await syncAnthropicProvider(plan.modelProvider);
 
 	const startedAt = Date.now();
 	const dir = mkdtempSync(join(tmpdir(), "pi-openshell-"));
-	const policyFile = join(dir, "policy.yaml");
 	const logFile = join(dir, "run.log");
 	const doneFile = join(dir, "run.done");
-	writeFileSync(policyFile, plan.policyYaml, { mode: 0o600 });
 	writeFileSync(logFile, "", { mode: 0o600 });
 
+	const releaseLock = plan.ephemeral ? () => {} : acquireSandboxLock(plan.sandboxName);
 	const viewer = await openHerdrRoleViewer(plan, logFile, doneFile);
-
-	const createArgs = ["sandbox", "create", "--name", plan.sandboxName, "--from", plan.image];
-	for (const prov of plan.providers) createArgs.push("--provider", prov);
-	if (plan.driverConfigJson) createArgs.push("--driver-config-json", plan.driverConfigJson);
-	createArgs.push("--policy", policyFile, "--", "/bin/sh", "-c", "sleep 3600");
-
-	onUpdate?.(`Starting OpenShell sandbox ${plan.sandboxName}…`);
-	viewer.log(`Starting OpenShell sandbox ${plan.sandboxName} (providers: ${plan.providers.join(", ")})…\n`);
-	const createProc = spawn("openshell", createArgs, { stdio: ["ignore", "pipe", "pipe"] });
-	let createErr = "";
-	createProc.stderr.on("data", (d) => {
-		createErr += String(d);
-	});
-	const createExited = new Promise<number | null>((resolve) => createProc.on("exit", resolve));
 
 	let ok = false;
 	try {
-		await Promise.race([
-			waitForSandboxReady(plan.sandboxName, signal),
-			createExited.then((code) => {
-				if (code !== 0) throw new Error(`openshell sandbox create failed (rc=${code}): ${createErr.trim()}`);
-			}),
-		]);
+		const ensured = await ensurePersistentSandbox({
+			sandboxName: plan.sandboxName,
+			project: plan.project,
+			role: plan.role,
+			image: plan.image,
+			providers: plan.providers,
+			policyYaml: plan.policyYaml,
+			specHash: plan.specHash,
+			fresh: plan.fresh,
+			ephemeral: plan.ephemeral,
+			signal,
+			onStatus(msg) {
+				onUpdate?.(msg);
+				viewer.log(`${msg}\n`);
+			},
+		});
 
-		onUpdate?.(`Running ${plan.role} in ${plan.sandboxName}…`);
-		viewer.log(`Sandbox Ready. Running ${plan.role}…\n\n`);
+		onUpdate?.(`Running ${plan.role} in ${plan.sandboxName} (${ensured.action})…`);
+		viewer.log(`Sandbox Ready (${ensured.action}). Running ${plan.role}…\n\n`);
 		const promptB64 = Buffer.from(plan.msg, "utf8").toString("base64");
 		const roleB64 = Buffer.from(plan.role, "utf8").toString("base64");
 		const projB64 = Buffer.from(plan.project, "utf8").toString("base64");
@@ -404,9 +598,10 @@ export const defaultSandboxExecutor: SandboxExecutor = async (plan, { signal, on
 
 		const script = [
 			"set -eu",
-			"mkdir -p /tmp/pi-agent",
+			"mkdir -p /tmp/pi-agent /sandbox",
 			'cat > /tmp/pi-agent/auth.json <<\'EOF\'\n{"anthropic":{"type":"oauth","access":"sk-ant-oat01-openshell","refresh":"unused","expires":4102444800000}}\nEOF',
 			`printf '%s' '${promptB64}' | base64 -d > /tmp/pi-agent/prompt.txt`,
+			"export HOME=/sandbox",
 			`export PI_ROLE="$(printf '%s' '${roleB64}' | base64 -d)"`,
 			`export AGENT_ROLE="$PI_ROLE"`,
 			`export AGENT_PROJECT="$(printf '%s' '${projB64}' | base64 -d)"`,
@@ -414,6 +609,7 @@ export const defaultSandboxExecutor: SandboxExecutor = async (plan, { signal, on
 			"export PI_CODING_AGENT_DIR=/tmp/pi-agent",
 			"export PI_ANTHROPIC_PLACEHOLDER_FILE=/tmp/pi-agent/placeholder",
 			...envExports,
+			"cd /sandbox",
 			`exec /app/node_modules/.bin/pi --no-session -e /app/server/extensions/openshell-oauth.js --provider anthropic --model '${plan.model}' -p "$(cat /tmp/pi-agent/prompt.txt)" </dev/null`,
 		].join("\n");
 
@@ -467,14 +663,13 @@ export const defaultSandboxExecutor: SandboxExecutor = async (plan, { signal, on
 		const text = res.stdout.trim() || res.stderr.trim() || "(no output)";
 		return { status: "done", text, isError: false };
 	} finally {
-		try {
-			createProc.kill("SIGTERM");
-		} catch {}
-		try {
-			await execFileAsync("openshell", ["sandbox", "delete", plan.sandboxName], { timeout: 30_000 });
-		} catch {}
-		await viewer.finish(ok, (Date.now() - startedAt) / 1000);
-		// Keep log dir briefly if Herdr viewer is tailing doneFile, then remove.
+		if (plan.ephemeral) {
+			await execFileAsync("openshell", ["sandbox", "delete", plan.sandboxName], { timeout: 30_000 }).catch(() => {});
+		} else {
+			await stopPersistentSandbox(plan.sandboxName).catch(() => {});
+		}
+		releaseLock();
+		await viewer.finish(ok, (Date.now() - startedAt) / 1000, plan.ephemeral ? "deleted" : "stopped (workspace preserved)");
 		if (process.env.HERDR_ENV === "1" && process.env.AGENT_HERDR_VIEW !== "0") {
 			setTimeout(() => {
 				try {
@@ -494,14 +689,14 @@ export interface OpenShellRunnerOptions {
 	image?: string;
 	modelProvider?: string;
 	model?: string;
+	serviceUrls?: Record<string, Record<string, string>>;
+	ephemeral?: boolean;
 	lookupProject?: (name: string) => Project | undefined;
 }
 
-/** Create the HostRunner for v2-granted Mac OpenShell role runs. */
 export function createOpenShellRunner(opts: OpenShellRunnerOptions = {}): HostRunner {
 	const executor = opts.executor ?? defaultSandboxExecutor;
 	const lookupProject = opts.lookupProject ?? getProject;
-	// Serialize sandbox starts/runs until NVIDIA/OpenShell#5902 is fixed.
 	let queue: Promise<unknown> = Promise.resolve();
 	const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
 		const next = queue.then(fn, fn);
@@ -532,31 +727,35 @@ export function createOpenShellRunner(opts: OpenShellRunnerOptions = {}): HostRu
 			const project = lookupProject(o.project);
 			if (!project) throw new Error(`Unknown project "${o.project}"`);
 
-			// Re-verify grant membership, permission existence, and pinned SHA-256 digests.
 			const resolvedGrant = verifyRoleGrantV2(project.id, project.name, o.role, {
 				agentsDir: opts.agentsDir,
 				local: opts.local,
 			});
 
-			// Resolve target-aware permissions strictly for Mac (fails closed on web-only permissions).
-			const macPerms = resolvedGrant.permissions.map((p) => resolvePermissionForTarget(p, "mac"));
-			const environment = buildPermissionEnv(macPerms);
-
+			const environment = buildPermissionEnv(resolvedGrant.permissions, opts.serviceUrls);
 			const modelProvider = opts.modelProvider ?? process.env.PI_OPENSHELL_MODEL_PROVIDER ?? DEFAULT_MODEL_PROVIDER;
-			const providers = [...new Set([modelProvider, ...macPerms.flatMap((p) => p.providers)])];
+			const providers = [...new Set([modelProvider, ...resolvedGrant.permissions.flatMap((p) => p.providers)])];
+			const image = opts.image ?? process.env.PI_OPENSHELL_IMAGE ?? DEFAULT_IMAGE;
+			const policyYaml = buildSandboxPolicy(resolvedGrant.permissions);
+			const specHash = sandboxSpecHash({ image, providers, policyYaml });
+			const sandboxName = opts.ephemeral
+				? `rl-e-${randomBytes(4).toString("hex")}`
+				: roleSandboxName(project.name, o.role);
+
 			const plan: SandboxExecutionPlan = {
-				sandboxName: `role-${randomBytes(4).toString("hex")}`,
+				sandboxName,
+				specHash,
 				project: project.name,
-				image: opts.image ?? process.env.PI_OPENSHELL_IMAGE ?? DEFAULT_IMAGE,
+				image,
 				model: opts.model ?? process.env.PI_OPENSHELL_MODEL ?? DEFAULT_MODEL,
 				modelProvider,
 				providers,
 				environment,
-				policyYaml: buildSandboxPolicy(macPerms),
-				driverConfigJson: buildDriverConfig(macPerms),
+				policyYaml,
 				role: o.role,
-				msg: `${buildWorkerContext(o.role, macPerms)}\n\nTask:\n${o.msg}`,
+				msg: `${buildWorkerContext(o.role, resolvedGrant.permissions, environment)}\n\nTask:\n${o.msg}`,
 				cwd: o.cwd,
+				ephemeral: opts.ephemeral,
 			};
 
 			return serialize(() => executor(plan, { signal: o.signal, onUpdate: o.onUpdate }));
@@ -566,7 +765,6 @@ export function createOpenShellRunner(opts: OpenShellRunnerOptions = {}): HostRu
 
 export default function (_pi: ExtensionAPI) {
 	const KEY = Symbol.for("pi-role-runner.v1");
-	// Do not overwrite an existing host runner (e.g. pi-web's worker runner).
 	if (!(globalThis as any)[KEY]) {
 		(globalThis as any)[KEY] = createOpenShellRunner();
 	}
