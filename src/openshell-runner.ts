@@ -14,6 +14,7 @@ import {
 import type { HostRunner, WaitResult } from "./role-runs.ts";
 import { loadRole } from "./roles.ts";
 import { agentDir, getProject, type Project } from "./store.ts";
+import { createWorkspacedRunner, shouldUseRemoteRunner } from "./workspaced-runner.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -766,6 +767,6 @@ export function createOpenShellRunner(opts: OpenShellRunnerOptions = {}): HostRu
 export default function (_pi: ExtensionAPI) {
 	const KEY = Symbol.for("pi-role-runner.v1");
 	if (!(globalThis as any)[KEY]) {
-		(globalThis as any)[KEY] = createOpenShellRunner();
+		(globalThis as any)[KEY] = shouldUseRemoteRunner() ? createWorkspacedRunner() : createOpenShellRunner();
 	}
 }
