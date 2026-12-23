@@ -488,6 +488,24 @@ test("unified GitOps agents catalog: .agents/roles discovery and YAML list with 
 	const role = loadRole(project, "castaway/castaway-operator", { fetch: false });
 	assert.deepEqual(role.wants, ["castaway-api-read", "castaway-repo-read"]);
 
+	execFileSync("git", ["-C", repo, "checkout", "-b", "feat/unmerged-role"], { stdio: "ignore" });
+	writeFileSync(
+		join(repo, ".agents", "roles", "unmerged-role.json"),
+		JSON.stringify({ description: "unmerged", wants: ["castaway-api-read"] }),
+	);
+	execFileSync("git", ["-C", repo, "add", "."], { stdio: "ignore" });
+	execFileSync("git", ["-C", repo, "commit", "-m", "unmerged role"], { stdio: "ignore" });
+	assert.throws(() => loadRole(project, "castaway/unmerged-role", { fetch: false }), /no \.agents\/roles\/unmerged-role\.json/);
+	const prevRef = process.env.PI_ROLES_REF;
+	process.env.PI_ROLES_REF = "feat/unmerged-role";
+	try {
+		const fromRef = loadRole(project, "castaway/unmerged-role", { fetch: false });
+		assert.deepEqual(fromRef.wants, ["castaway-api-read"]);
+	} finally {
+		if (prevRef === undefined) delete process.env.PI_ROLES_REF;
+		else process.env.PI_ROLES_REF = prevRef;
+	}
+
 	const pkgParsed = parseSimpleYaml("name: p\npackages:\n  - npm:@gotgenes/pi-anthropic-auth@3.4.4\n");
 	assert.deepEqual(pkgParsed.packages, ["npm:@gotgenes/pi-anthropic-auth@3.4.4"]);
 	const apiDef = normalizePermission(parseSimpleYaml("name: castaway-api-read\nproviders:\n  - castaway-api\n"), "castaway-api-read");
