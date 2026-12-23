@@ -235,15 +235,9 @@ export function loadRole(project: Project, roleId: string, { fetch = true } = {}
 	const ref = originDefault(dir);
 	const merged = showRoleFile(dir, ref, role);
 	if (merged) return merged;
-	// Unmerged v2 role branch fallback: v2 role files carry only advisory description/wants
-	// (permissions are enforced strictly by pinned grants in infra/agents/grants.json).
-	const candidates = process.env.PI_ROLES_REF
-		? [process.env.PI_ROLES_REF]
-		: git(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
-				.split("\n")
-				.filter(Boolean);
-	for (const branch of candidates) {
-		const parsed = showRoleFile(dir, branch, role);
+	const overrideRef = process.env.PI_ROLES_REF?.trim();
+	if (overrideRef) {
+		const parsed = showRoleFile(dir, overrideRef, role);
 		if (parsed && isPureV2Role(parsed)) return parsed;
 	}
 	throw new Error(`Role ${roleId}: no .agents/roles/${role}.json or .pi/roles/${role}.json on ${ref}`);
