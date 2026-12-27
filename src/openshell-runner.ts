@@ -20,6 +20,7 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_IMAGE = "ghcr.io/bry-guy/pi-web:latest";
 const DEFAULT_MODEL_PROVIDER = "pi-web-anthropic";
+const GOOGLE_AI_ULTRA_MODEL_PROVIDER = "pi-web-google-ai-ultra";
 const DEFAULT_MODEL = "claude-haiku-4-5";
 const DEFAULT_BINARIES = ["/usr/local/bin/node", "/usr/bin/curl"];
 const MAX_SANDBOX_NAME = 19;
@@ -31,6 +32,7 @@ const RESERVED_ENV = new Set([
 	"PI_ROLE",
 	"PI_CODING_AGENT_DIR",
 	"PI_ANTHROPIC_PLACEHOLDER_FILE",
+	"PI_MODEL_PLACEHOLDERS_FILE",
 	"AGENT_SANDBOX",
 	"AGENT_PROJECT",
 	"AGENT_ROLE",
@@ -47,9 +49,11 @@ export interface SandboxExecutionPlan {
 	specHash: string;
 	project: string;
 	image: string;
+	provider: string;
 	model: string;
 	modelProvider: string;
 	providers: string[];
+	packages: string[];
 	environment: Record<string, string>;
 	policyYaml: string;
 	role: string;
@@ -123,6 +127,21 @@ export function buildSandboxPolicy(permissions: PermissionDef[]): string {
 		});
 	}
 
+	const hasPackages = permissions.some((p) => (p.packages?.length ?? 0) > 0);
+	if (hasPackages) {
+		egressEntries.push({
+			name: "npm",
+			rule: {
+				host: "registry.npmjs.org",
+				port: 443,
+				protocol: "rest",
+				access: "read-write",
+				allowEncodedSlash: true,
+				binaries: ["/usr/local/bin/node"],
+			},
+		});
+	}
+
 	if (egressEntries.length) {
 		lines.push("network_policies:");
 		for (const { name, rule } of egressEntries) {
@@ -152,6 +171,25 @@ export function buildSandboxPolicy(permissions: PermissionDef[]): string {
 			lines.push("    binaries:");
 			for (const b of bins) lines.push(`      - path: ${b}`);
 		}
+	}
+
+	const middlewares = permissions.flatMap((p) => p.middlewares ?? []);
+	if (middlewares.length) {
+		lines.push("network_middlewares:");
+		middlewares.forEach((m, i) => {
+			lines.push(`  middleware-${i + 1}:`);
+			lines.push(`    middleware: ${m.middleware}`);
+			lines.push(`    order: ${i}`);
+			lines.push("    endpoints:");
+			lines.push("      include:");
+			for (const host of m.hosts) lines.push(`        - ${host}`);
+			if (m.config && Object.keys(m.config).length) {
+				lines.push("    config:");
+				for (const [k, v] of Object.entries(m.config).sort(([a], [b]) => a.localeCompare(b))) {
+					lines.push(`      ${k}: ${JSON.stringify(v)}`);
+				}
+			}
+		});
 	}
 
 	return `${lines.join("\n")}\n`;
@@ -216,34 +254,54 @@ export function buildPermissionEnv(
 	return env;
 }
 
-export async function syncAnthropicProvider(modelProvider: string): Promise<void> {
-	if (modelProvider !== DEFAULT_MODEL_PROVIDER || process.env.PI_OPENSHELL_SKIP_AUTH_SYNC === "1") return;
+async function syncGatewayModelToken(
+	authKey: "anthropic" | "google-ai-ultra",
+	providerName: string,
+	credentialKey: string,
+	cacheName: string,
+): Promise<void> {
+	if (process.env.PI_OPENSHELL_SKIP_AUTH_SYNC === "1") return;
 	const authPath = join(agentDir(), "auth.json");
 	if (!existsSync(authPath)) return;
 	let token = "";
 	try {
 		const raw = JSON.parse(readFileSync(authPath, "utf8"));
-		token = typeof raw?.anthropic?.access === "string" ? raw.anthropic.access.trim() : "";
+		token = typeof raw?.[authKey]?.access === "string" ? raw[authKey].access.trim() : "";
 	} catch {
 		return;
 	}
 	if (!token || token.includes("openshell")) return;
 
 	const cacheDir = join(homedir(), ".cache");
-	const hashFile = join(cacheDir, "openshell-anthropic-token.sha256");
+	const hashFile = join(cacheDir, cacheName);
 	const digest = createHash("sha256").update(token).digest("hex");
 	try {
 		if (existsSync(hashFile) && readFileSync(hashFile, "utf8").trim() === digest) return;
 	} catch {}
 
 	try {
-		await execFileAsync("openshell", ["provider", "update", modelProvider, "--credential", "access_token"], {
+		await execFileAsync("openshell", ["provider", "update", providerName, "--credential", credentialKey], {
 			timeout: 15_000,
-			env: { ...process.env, access_token: token },
+			env: { ...process.env, [credentialKey]: token },
 		});
 		mkdirSync(cacheDir, { recursive: true });
 		writeFileSync(hashFile, `${digest}\n`, { mode: 0o600 });
 	} catch {}
+}
+
+export async function syncModelProviders(providers: string[]): Promise<void> {
+	const set = new Set(providers);
+	if (set.has(DEFAULT_MODEL_PROVIDER)) {
+		await syncGatewayModelToken("anthropic", DEFAULT_MODEL_PROVIDER, "access_token", "openshell-anthropic-token.sha256");
+	}
+	if (set.has(GOOGLE_AI_ULTRA_MODEL_PROVIDER)) {
+		await syncGatewayModelToken(
+			"google-ai-ultra",
+			GOOGLE_AI_ULTRA_MODEL_PROVIDER,
+			"OPENSHELL_GOOGLE_AI_ULTRA_PLACEHOLDER",
+			"openshell-google-ai-ultra-token.sha256",
+		);
+	}
 }
 
 function runnerStateDir(): string {
@@ -556,8 +614,57 @@ async function openHerdrRoleViewer(plan: SandboxExecutionPlan, logFile: string, 
 	};
 }
 
+function shellQuote(value: string): string {
+	return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function buildRunScript(
+	plan: Pick<SandboxExecutionPlan, "msg" | "role" | "project" | "environment" | "providers" | "packages" | "provider" | "model">,
+): string {
+	const promptB64 = Buffer.from(plan.msg, "utf8").toString("base64");
+	const roleB64 = Buffer.from(plan.role, "utf8").toString("base64");
+	const projB64 = Buffer.from(plan.project, "utf8").toString("base64");
+	const envExports = Object.entries(plan.environment).map(([k, v]) => {
+		const vB64 = Buffer.from(v, "utf8").toString("base64");
+		return `export ${k}="$(printf '%s' '${vB64}' | base64 -d)"`;
+	});
+
+	const markerAuth: Record<string, { type: "oauth"; access: string; refresh: string; expires: number }> = {};
+	if (plan.providers.includes(DEFAULT_MODEL_PROVIDER)) {
+		markerAuth.anthropic = { type: "oauth", access: "sk-ant-oat01-openshell", refresh: "unused", expires: 4102444800000 };
+	}
+	if (plan.providers.includes(GOOGLE_AI_ULTRA_MODEL_PROVIDER)) {
+		markerAuth["google-ai-ultra"] = {
+			type: "oauth",
+			access: "ya29.openshell-google-ai-ultra",
+			refresh: "unused",
+			expires: 4102444800000,
+		};
+	}
+	const authJsonB64 = Buffer.from(`${JSON.stringify(markerAuth)}\n`, "utf8").toString("base64");
+	const extensionArgs = plan.packages.map((p) => ` -e ${shellQuote(p)}`).join("");
+
+	return [
+		"set -eu",
+		"mkdir -p /tmp/pi-agent /sandbox",
+		`printf '%s' '${authJsonB64}' | base64 -d > /tmp/pi-agent/auth.json`,
+		`printf '%s' '${promptB64}' | base64 -d > /tmp/pi-agent/prompt.txt`,
+		"export HOME=/sandbox",
+		`export PI_ROLE="$(printf '%s' '${roleB64}' | base64 -d)"`,
+		`export AGENT_ROLE="$PI_ROLE"`,
+		`export AGENT_PROJECT="$(printf '%s' '${projB64}' | base64 -d)"`,
+		"export AGENT_SANDBOX=openshell",
+		"export PI_CODING_AGENT_DIR=/tmp/pi-agent",
+		"export PI_ANTHROPIC_PLACEHOLDER_FILE=/tmp/pi-agent/placeholder",
+		"export PI_MODEL_PLACEHOLDERS_FILE=/tmp/pi-agent/placeholders.json",
+		...envExports,
+		"cd /sandbox",
+		`exec /app/node_modules/.bin/pi --no-session -e /app/server/extensions/openshell-oauth.js${extensionArgs} --provider ${shellQuote(plan.provider)} --model ${shellQuote(plan.model)} -p "$(cat /tmp/pi-agent/prompt.txt)" </dev/null`,
+	].join("\n");
+}
+
 export const defaultSandboxExecutor: SandboxExecutor = async (plan, { signal, onUpdate }) => {
-	await syncAnthropicProvider(plan.modelProvider);
+	await syncModelProviders(plan.providers);
 
 	const startedAt = Date.now();
 	const dir = mkdtempSync(join(tmpdir(), "pi-openshell-"));
@@ -589,30 +696,7 @@ export const defaultSandboxExecutor: SandboxExecutor = async (plan, { signal, on
 
 		onUpdate?.(`Running ${plan.role} in ${plan.sandboxName} (${ensured.action})…`);
 		viewer.log(`Sandbox Ready (${ensured.action}). Running ${plan.role}…\n\n`);
-		const promptB64 = Buffer.from(plan.msg, "utf8").toString("base64");
-		const roleB64 = Buffer.from(plan.role, "utf8").toString("base64");
-		const projB64 = Buffer.from(plan.project, "utf8").toString("base64");
-		const envExports = Object.entries(plan.environment).map(([k, v]) => {
-			const vB64 = Buffer.from(v, "utf8").toString("base64");
-			return `export ${k}="$(printf '%s' '${vB64}' | base64 -d)"`;
-		});
-
-		const script = [
-			"set -eu",
-			"mkdir -p /tmp/pi-agent /sandbox",
-			'cat > /tmp/pi-agent/auth.json <<\'EOF\'\n{"anthropic":{"type":"oauth","access":"sk-ant-oat01-openshell","refresh":"unused","expires":4102444800000}}\nEOF',
-			`printf '%s' '${promptB64}' | base64 -d > /tmp/pi-agent/prompt.txt`,
-			"export HOME=/sandbox",
-			`export PI_ROLE="$(printf '%s' '${roleB64}' | base64 -d)"`,
-			`export AGENT_ROLE="$PI_ROLE"`,
-			`export AGENT_PROJECT="$(printf '%s' '${projB64}' | base64 -d)"`,
-			"export AGENT_SANDBOX=openshell",
-			"export PI_CODING_AGENT_DIR=/tmp/pi-agent",
-			"export PI_ANTHROPIC_PLACEHOLDER_FILE=/tmp/pi-agent/placeholder",
-			...envExports,
-			"cd /sandbox",
-			`exec /app/node_modules/.bin/pi --no-session -e /app/server/extensions/openshell-oauth.js --provider anthropic --model '${plan.model}' -p "$(cat /tmp/pi-agent/prompt.txt)" </dev/null`,
-		].join("\n");
+		const script = buildRunScript(plan);
 
 		const res = await new Promise<{ code: number | null; stdout: string; stderr: string; error?: Error }>((resolve) => {
 			const child = spawn(
@@ -734,8 +818,20 @@ export function createOpenShellRunner(opts: OpenShellRunnerOptions = {}): HostRu
 			});
 
 			const environment = buildPermissionEnv(resolvedGrant.permissions, opts.serviceUrls);
-			const modelProvider = opts.modelProvider ?? process.env.PI_OPENSHELL_MODEL_PROVIDER ?? DEFAULT_MODEL_PROVIDER;
-			const providers = [...new Set([modelProvider, ...resolvedGrant.permissions.flatMap((p) => p.providers)])];
+			const packages = [...new Set(resolvedGrant.permissions.flatMap((p) => p.packages ?? []))].sort();
+			const rawModel = opts.model ?? process.env.PI_OPENSHELL_MODEL ?? DEFAULT_MODEL;
+			const slashIdx = rawModel.indexOf("/");
+			const piProvider = slashIdx > 0 ? rawModel.slice(0, slashIdx) : "anthropic";
+			const modelId = slashIdx > 0 ? rawModel.slice(slashIdx + 1) : rawModel;
+			const inferredModelProvider =
+				piProvider === "google-ai-ultra"
+					? GOOGLE_AI_ULTRA_MODEL_PROVIDER
+					: piProvider === "antigravity"
+						? ""
+						: DEFAULT_MODEL_PROVIDER;
+			const modelProvider = opts.modelProvider ?? process.env.PI_OPENSHELL_MODEL_PROVIDER ?? inferredModelProvider;
+			const permProviders = resolvedGrant.permissions.flatMap((p) => p.providers);
+			const providers = [...new Set([...(modelProvider ? [modelProvider] : []), ...permProviders])];
 			const image = opts.image ?? process.env.PI_OPENSHELL_IMAGE ?? DEFAULT_IMAGE;
 			const policyYaml = buildSandboxPolicy(resolvedGrant.permissions);
 			const specHash = sandboxSpecHash({ image, providers, policyYaml });
@@ -748,9 +844,11 @@ export function createOpenShellRunner(opts: OpenShellRunnerOptions = {}): HostRu
 				specHash,
 				project: project.name,
 				image,
-				model: opts.model ?? process.env.PI_OPENSHELL_MODEL ?? DEFAULT_MODEL,
+				provider: piProvider,
+				model: modelId,
 				modelProvider,
 				providers,
+				packages,
 				environment,
 				policyYaml,
 				role: o.role,

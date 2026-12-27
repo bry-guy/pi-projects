@@ -22,6 +22,7 @@ const {
 	buildPermissionEnv,
 	buildSandboxPolicy,
 	createOpenShellRunner,
+	buildRunScript,
 	loadRunnerServiceUrls,
 	roleSandboxName,
 	sandboxSpecHash,
@@ -510,4 +511,81 @@ test("unified GitOps agents catalog: .agents/roles discovery and YAML list with 
 	assert.deepEqual(pkgParsed.packages, ["npm:@gotgenes/pi-anthropic-auth@3.4.4"]);
 	const apiDef = normalizePermission(parseSimpleYaml("name: castaway-api-read\nproviders:\n  - castaway-api\n"), "castaway-api-read");
 	assert.equal(permissionDigest(apiDef).length, 64);
+});
+
+test("openshell-runner: emits middlewares + npm egress, loads packages, and routes google-ai-ultra / antigravity", async (t) => {
+	const { agentsDir } = setupEnv(t);
+	const project = createProject("labrat");
+
+	const agyYaml = [
+		"name: agy",
+		"providers:",
+		"  - agy-google",
+		"packages:",
+		"  - git:github.com/bry-guy/pi-antigravity-bridge@0eeb82e6780d0dc4e7e76cb6d61639573d298270",
+		"egress:",
+		"  - host: oauth2.googleapis.com",
+		"    port: 443",
+		"    access: read-write",
+		"    binaries:",
+		"      - /usr/local/bin/agy",
+		"      - /usr/local/bin/node",
+		"middlewares:",
+		"  - middleware: oauth",
+		"    hosts:",
+		"      - oauth2.googleapis.com",
+		"    config:",
+		"      login: agy",
+	].join("\n");
+	writeFileSync(join(agentsDir, "permissions", "agy.yaml"), `${agyYaml}\n`);
+	const agyDef = normalizePermission(parseSimpleYaml(agyYaml), "agy");
+	const agyPin = pinPermission(agyDef);
+	writeGrants(agentsDir, {
+		labrat: { roles: { "infra/infra-proposer": { permissions: [agyPin] } } },
+	});
+
+	const policy = buildSandboxPolicy([agyDef]);
+	assert.match(policy, /host: registry\.npmjs\.org/);
+	assert.match(policy, /allow_encoded_slash: true/);
+	assert.match(policy, /network_middlewares:/);
+	assert.match(policy, /middleware: oauth/);
+	assert.match(policy, /- oauth2\.googleapis\.com/);
+	assert.match(policy, /login: "agy"/);
+
+	const plans: SandboxExecutionPlan[] = [];
+	const ultraRunner = createOpenShellRunner({
+		agentsDir,
+		model: "google-ai-ultra/gemini-4-neon",
+		executor: async (plan) => {
+			plans.push(plan);
+			return { status: "done", text: "ok", isError: false };
+		},
+	});
+	await ultraRunner.run({ project: "labrat", role: "infra/infra-proposer", msg: "check", cwd: project.path });
+	assert.equal(plans[0].provider, "google-ai-ultra");
+	assert.equal(plans[0].model, "gemini-4-neon");
+	assert.equal(plans[0].modelProvider, "pi-web-google-ai-ultra");
+	assert.ok(plans[0].providers.includes("pi-web-google-ai-ultra"));
+	assert.ok(plans[0].providers.includes("agy-google"));
+	const script = buildRunScript(plans[0]);
+	assert.match(script, / -e 'git:github\.com\/bry-guy\/pi-antigravity-bridge@0eeb82e6780d0dc4e7e76cb6d61639573d298270' /);
+	assert.match(script, /--provider 'google-ai-ultra' --model 'gemini-4-neon'/);
+	execFileSync("sh", ["-n", "-c", script]);
+	const authB64 = script.match(/'([^']+)' \| base64 -d > \/tmp\/pi-agent\/auth\.json/)![1];
+	assert.deepEqual(Object.keys(JSON.parse(Buffer.from(authB64, "base64").toString())), ["google-ai-ultra"]);
+	assert.match(plans[0].policyYaml, /network_middlewares:/);
+
+	const agyRunner = createOpenShellRunner({
+		agentsDir,
+		model: "antigravity/gemini-4-neon",
+		executor: async (plan) => {
+			plans.push(plan);
+			return { status: "done", text: "ok", isError: false };
+		},
+	});
+	await agyRunner.run({ project: "labrat", role: "infra/infra-proposer", msg: "check", cwd: project.path });
+	assert.equal(plans[1].provider, "antigravity");
+	assert.equal(plans[1].model, "gemini-4-neon");
+	assert.equal(plans[1].modelProvider, "");
+	assert.deepEqual(plans[1].providers, ["agy-google"]);
 });
