@@ -10,7 +10,55 @@ const PERM_NAME = /^[a-z0-9][a-z0-9._:-]*$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HTTP_METHOD = /^(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE)$/;
+const AUTHORITY_TARGET = /^[a-z0-9][a-z0-9-]{0,31}\/pi:(?:\*|[a-z0-9][a-z0-9._-]{0,127})$/;
+const AUTHORITY_NOTE_MAX = 400;
 const SAFE_GIT = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
+
+function hasControlChar(value: string): boolean {
+	for (let i = 0; i < value.length; i++) {
+		const code = value.charCodeAt(i);
+		if (code < 0x20 || code === 0x7f) return true;
+	}
+	return false;
+}
+
+function normalizeAuthority(rawAuthority: unknown, permName: string): AuthorityRule {
+	if (typeof rawAuthority !== "object" || rawAuthority === null || Array.isArray(rawAuthority)) {
+		throw new Error(`Permission "${permName}": authority must be a mapping`);
+	}
+	const authRaw = rawAuthority as Record<string, unknown>;
+	const level = String(authRaw.level ?? "").trim();
+	if (level !== "instruct" && level !== "delegate") {
+		throw new Error(`Permission "${permName}": unsupported authority level "${authRaw.level}"`);
+	}
+	const targets = [
+		...new Set(
+			asArray(authRaw.targets as string | string[] | undefined)
+				.map((t) => String(t).trim().toLowerCase())
+				.filter(Boolean),
+		),
+	].sort();
+	if (!targets.length) {
+		throw new Error(`Permission "${permName}": authority requires at least one target`);
+	}
+	for (const target of targets) {
+		if (!AUTHORITY_TARGET.test(target)) {
+			throw new Error(
+				`Permission "${permName}": invalid authority target "${target}" (expected <host>/pi:* or <host>/pi:<slug>)`,
+			);
+		}
+	}
+	if (typeof authRaw.note !== "string") {
+		throw new Error(`Permission "${permName}": authority requires a string note`);
+	}
+	const note = authRaw.note.trim();
+	if (!note || note.length > AUTHORITY_NOTE_MAX || hasControlChar(note)) {
+		throw new Error(
+			`Permission "${permName}": authority.note must be a single line of 1-${AUTHORITY_NOTE_MAX} printable characters`,
+		);
+	}
+	return { level, targets, note };
+}
 
 export interface EgressHttpRule {
 	method: string;
@@ -33,6 +81,14 @@ export interface MiddlewareRule {
 	config?: Record<string, unknown>;
 }
 
+export type AuthorityLevel = "instruct" | "delegate";
+
+export interface AuthorityRule {
+	level: AuthorityLevel;
+	targets: string[];
+	note: string;
+}
+
 export interface PermissionDef {
 	name: string;
 	providers: string[];
@@ -40,6 +96,7 @@ export interface PermissionDef {
 	environment?: Record<string, string>;
 	packages?: string[];
 	middlewares?: MiddlewareRule[];
+	authority?: AuthorityRule;
 }
 
 export interface RoleGrantSpec {
@@ -371,12 +428,15 @@ export function normalizePermission(raw: Record<string, unknown>, fallbackName: 
 		};
 	});
 
+	const authority = raw.authority != null ? normalizeAuthority(raw.authority, name) : undefined;
+
 	const hasAny =
 		providers.length > 0 ||
 		egress.length > 0 ||
 		Boolean(environment) ||
 		packages.length > 0 ||
-		middlewares.length > 0;
+		middlewares.length > 0 ||
+		Boolean(authority);
 	if (!hasAny) {
 		throw new Error(`Permission "${name}" must define at least one capability`);
 	}
@@ -388,6 +448,7 @@ export function normalizePermission(raw: Record<string, unknown>, fallbackName: 
 		...(environment ? { environment } : {}),
 		...(packages.length ? { packages } : {}),
 		...(middlewares.length ? { middlewares } : {}),
+		...(authority ? { authority } : {}),
 	};
 }
 
@@ -527,6 +588,9 @@ function verifyPinnedList(
 		const actual = permissionDigest(def);
 		if (actual !== digest) {
 			throw new Error(`Can't start ${roleId}: permission "${name}" changed since pinning; ${remediateHint}`);
+		}
+		if (def.authority) {
+			throw new Error(`Can't start ${roleId}: roles may not pin authority permission "${name}" (primes only)`);
 		}
 		permissions.push(def);
 	}

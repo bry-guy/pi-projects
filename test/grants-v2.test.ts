@@ -589,3 +589,78 @@ test("openshell-runner: emits middlewares + npm egress, loads packages, and rout
 	assert.equal(plans[1].modelProvider, "");
 	assert.deepEqual(plans[1].providers, ["agy-google"]);
 });
+
+test("v2 grants: authority permissions parse and hash deterministically in catalog, and roles are forbidden from pinning them", (t) => {
+	const { root, agentsDir, permsDir } = setupEnv(t);
+	const project = makeProjectWithRoles(root, {
+		"castaway-operator": { description: "reads castaway", wants: ["castaway-api-read"] },
+	});
+
+	const delegateYaml = [
+		"name: authority-delegate",
+		"description: Act as Bryan's delegate for routine low-risk approvals",
+		"authority:",
+		"  level: delegate",
+		"  targets:",
+		'    - "tau/pi:*"',
+		'    - "mac/pi:*"',
+		'    - "MAC/pi:*"',
+		'  note: "Authorized delegate for routine, low-risk approvals."',
+	].join("\n");
+	const instructYaml = [
+		"name: bunker-director-instruct",
+		"authority:",
+		"  level: instruct",
+		"  targets:",
+		'    - "mac/pi:swarm"',
+		'  note: "Direct work instructions for Bunker tasks."',
+	].join("\n");
+
+	writeFileSync(join(permsDir, "authority-delegate.yaml"), `${delegateYaml}\n`);
+	writeFileSync(join(permsDir, "bunker-director-instruct.yaml"), `${instructYaml}\n`);
+	writeFileSync(join(permsDir, "castaway-api-read.yaml"), "name: castaway-api-read\nprovider: castaway-api\n");
+
+	const catalog = loadPermissions(permsDir);
+	const del = catalog.get("authority-delegate")!;
+	assert.deepEqual(del.authority, {
+		level: "delegate",
+		targets: ["mac/pi:*", "tau/pi:*"],
+		note: "Authorized delegate for routine, low-risk approvals.",
+	});
+	const ins = catalog.get("bunker-director-instruct")!;
+	assert.deepEqual(ins.authority, {
+		level: "instruct",
+		targets: ["mac/pi:swarm"],
+		note: "Direct work instructions for Bunker tasks.",
+	});
+	assert.notEqual(
+		permissionDigest(del),
+		permissionDigest({ ...del, authority: { ...del.authority!, note: "Changed note." } }),
+	);
+
+	writeGrants(agentsDir, {
+		castaway: { roles: { "castaway/castaway-operator": { permissions: [pinPermission(catalog.get("castaway-api-read")!)] } } },
+	});
+	const okRole = verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator", { agentsDir, local: true });
+	assert.deepEqual(okRole.permissions.map((p) => p.name), ["castaway-api-read"]);
+
+	writeGrants(agentsDir, {
+		castaway: { roles: { "castaway/castaway-operator": { permissions: [pinPermission(del)] } } },
+	});
+	assert.throws(
+		() => verifyRoleGrantV2(project.id, project.name, "castaway/castaway-operator", { agentsDir, local: true }),
+		/roles may not pin authority permission "authority-delegate"/,
+	);
+
+	for (const bad of [
+		{ name: "bad-level", authority: { level: "admin", targets: ["mac/pi:*"], note: "ok" } },
+		{ name: "bad-cc", authority: { level: "instruct", targets: ["mac/cc:*"], note: "ok" } },
+		{ name: "bad-worker", authority: { level: "instruct", targets: ["worker:labrat"], note: "ok" } },
+		{ name: "bad-glob", authority: { level: "instruct", targets: ["mac/pi:swarm*"], note: "ok" } },
+		{ name: "bad-empty-targets", authority: { level: "instruct", targets: [], note: "ok" } },
+		{ name: "bad-note-multiline", authority: { level: "instruct", targets: ["mac/pi:swarm"], note: "line1\nline2" } },
+		{ name: "bad-note-empty", authority: { level: "instruct", targets: ["mac/pi:swarm"], note: "   " } },
+	]) {
+		assert.throws(() => normalizePermission(bad, bad.name));
+	}
+});
