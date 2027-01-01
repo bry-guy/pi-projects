@@ -11,15 +11,44 @@ const SHA256_HEX = /^[a-f0-9]{64}$/;
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HTTP_METHOD = /^(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE)$/;
 const AUTHORITY_TARGET = /^[a-z0-9][a-z0-9-]{0,31}\/pi:(?:\*|[a-z0-9][a-z0-9._-]{0,127})$/;
-const AUTHORITY_NOTE_MAX = 400;
+const AUTHORITY_REPO = /^[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}$/;
+const AUTHORITY_MAX_REPOS = 8;
+const AUTHORITY_NOTE_MAX = 240;
+const AUTHORITY_META_VAL_MAX = 512;
+export const MAX_AUTHORITIES_PER_PRIME = 6;
+export const AUTHORITY_ACTIONS = [
+	"approve_decision",
+	"approve_merge",
+	"approve_publish",
+	"assign_work",
+] as const;
+const AUTHORITY_ACTION_SET = new Set<string>(AUTHORITY_ACTIONS);
+const AUTHORITY_REPO_SCOPED_ACTIONS = new Set<string>(["approve_publish"]);
+const ALLOWED_AUTHORITY_KEYS = new Set(["actions", "targets", "repos", "note"]);
+const COLLISION_HEX_RE = /^-[0-9a-f]{8}$/;
 const SAFE_GIT = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
 
 function hasControlChar(value: string): boolean {
 	for (let i = 0; i < value.length; i++) {
 		const code = value.charCodeAt(i);
-		if (code < 0x20 || code === 0x7f) return true;
+		if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
 	}
 	return false;
+}
+
+export function formatAuthorityMetaValue(entry: {
+	grant: string;
+	actions: readonly string[];
+	repos?: readonly string[];
+	note?: string;
+}): string {
+	const parts = [
+		entry.grant,
+		`actions=${entry.actions.join(",")}`,
+		entry.repos?.length ? `repos=${entry.repos.join(",")}` : "scope=general (non-deploy, non-CODEOWNERS)",
+	];
+	if (entry.note) parts.push(`note=${entry.note}`);
+	return parts.join(" | ");
 }
 
 function normalizeAuthority(rawAuthority: unknown, permName: string): AuthorityRule {
@@ -27,9 +56,25 @@ function normalizeAuthority(rawAuthority: unknown, permName: string): AuthorityR
 		throw new Error(`Permission "${permName}": authority must be a mapping`);
 	}
 	const authRaw = rawAuthority as Record<string, unknown>;
-	const level = String(authRaw.level ?? "").trim();
-	if (level !== "instruct" && level !== "delegate") {
-		throw new Error(`Permission "${permName}": unsupported authority level "${authRaw.level}"`);
+	for (const key of Object.keys(authRaw)) {
+		if (!ALLOWED_AUTHORITY_KEYS.has(key)) {
+			throw new Error(`Permission "${permName}": unsupported authority key "${key}"`);
+		}
+	}
+	const actions = [
+		...new Set(
+			asArray(authRaw.actions as string | string[] | undefined)
+				.map((a) => String(a).trim().toLowerCase())
+				.filter(Boolean),
+		),
+	].sort() as AuthorityAction[];
+	if (!actions.length) {
+		throw new Error(`Permission "${permName}": authority requires at least one action`);
+	}
+	for (const action of actions) {
+		if (!AUTHORITY_ACTION_SET.has(action)) {
+			throw new Error(`Permission "${permName}": unsupported authority action "${action}"`);
+		}
 	}
 	const targets = [
 		...new Set(
@@ -48,16 +93,92 @@ function normalizeAuthority(rawAuthority: unknown, permName: string): AuthorityR
 			);
 		}
 	}
-	if (typeof authRaw.note !== "string") {
-		throw new Error(`Permission "${permName}": authority requires a string note`);
+	let repos: string[] | undefined;
+	if (authRaw.repos !== undefined && authRaw.repos !== null) {
+		repos = [
+			...new Set(
+				asArray(authRaw.repos as string | string[] | undefined)
+					.map((r) => String(r).trim().toLowerCase())
+					.filter(Boolean),
+			),
+		].sort();
+		if (!repos.length) {
+			throw new Error(`Permission "${permName}": authority.repos must be non-empty when specified`);
+		}
+		if (repos.length > AUTHORITY_MAX_REPOS) {
+			throw new Error(`Permission "${permName}": authority.repos exceeds max ${AUTHORITY_MAX_REPOS}`);
+		}
+		for (const repo of repos) {
+			if (!AUTHORITY_REPO.test(repo)) {
+				throw new Error(`Permission "${permName}": invalid authority repo "${repo}" (expected <owner>/<repo>)`);
+			}
+		}
 	}
-	const note = authRaw.note.trim();
-	if (!note || note.length > AUTHORITY_NOTE_MAX || hasControlChar(note)) {
+	for (const action of actions) {
+		if (AUTHORITY_REPO_SCOPED_ACTIONS.has(action) && !repos?.length) {
+			throw new Error(`Permission "${permName}": authority action "${action}" requires non-empty repos scope`);
+		}
+	}
+	let note: string | undefined;
+	if (authRaw.note !== undefined && authRaw.note !== null) {
+		if (typeof authRaw.note !== "string") {
+			throw new Error(`Permission "${permName}": authority.note must be a string`);
+		}
+		const trimmed = authRaw.note.trim();
+		if (!trimmed || trimmed.length > AUTHORITY_NOTE_MAX || hasControlChar(trimmed)) {
+			throw new Error(
+				`Permission "${permName}": authority.note must be a single line of 1-${AUTHORITY_NOTE_MAX} printable characters`,
+			);
+		}
+		note = trimmed;
+	}
+	const sampleMeta = formatAuthorityMetaValue({
+		grant: `${permName}@000000000000`,
+		actions,
+		repos,
+		note,
+	});
+	if (sampleMeta.length > AUTHORITY_META_VAL_MAX) {
 		throw new Error(
-			`Permission "${permName}": authority.note must be a single line of 1-${AUTHORITY_NOTE_MAX} printable characters`,
+			`Permission "${permName}": formatted authority metadata exceeds ${AUTHORITY_META_VAL_MAX} characters`,
 		);
 	}
-	return { level, targets, note };
+	return {
+		actions,
+		targets,
+		...(repos ? { repos } : {}),
+		...(note ? { note } : {}),
+	};
+}
+
+export function matchesAuthorityTarget(pattern: string, to: string): boolean {
+	const p = String(pattern || "").trim().toLowerCase();
+	const target = String(to || "").trim().toLowerCase();
+	if (!AUTHORITY_TARGET.test(p)) return false;
+	const pSlash = p.indexOf("/");
+	const tSlash = target.indexOf("/");
+	if (pSlash <= 0 || tSlash <= 0) return false;
+	if (p.slice(0, pSlash) !== target.slice(0, tSlash)) return false;
+	const pPeer = p.slice(pSlash + 1);
+	const tPeer = target.slice(tSlash + 1);
+	if (!tPeer.startsWith("pi:")) return false;
+	const tSlug = tPeer.slice(3);
+	if (!tSlug || /\s/.test(tSlug)) return false;
+	if (pPeer === "pi:*") return true;
+	const pSlug = pPeer.slice(3);
+	if (tSlug === pSlug) return true;
+	const prefix = pSlug.slice(0, 31);
+	return tSlug.startsWith(prefix) && COLLISION_HEX_RE.test(tSlug.slice(prefix.length));
+}
+
+export function matchPrimeAuthorities<T extends { name: string; targets: readonly string[] }>(
+	authorities: readonly T[] | undefined,
+	to: string,
+): T[] {
+	if (!Array.isArray(authorities) || !authorities.length) return [];
+	return authorities
+		.filter((a) => a && Array.isArray(a.targets) && a.targets.some((pattern: string) => matchesAuthorityTarget(pattern, to)))
+		.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
 }
 
 export interface EgressHttpRule {
@@ -81,12 +202,13 @@ export interface MiddlewareRule {
 	config?: Record<string, unknown>;
 }
 
-export type AuthorityLevel = "instruct" | "delegate";
+export type AuthorityAction = (typeof AUTHORITY_ACTIONS)[number];
 
 export interface AuthorityRule {
-	level: AuthorityLevel;
+	actions: AuthorityAction[];
 	targets: string[];
-	note: string;
+	repos?: string[];
+	note?: string;
 }
 
 export interface PermissionDef {

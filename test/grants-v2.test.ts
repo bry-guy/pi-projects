@@ -312,7 +312,7 @@ test("v2 grants: role lacking a wanted permission runs strictly with what is gra
 	const runner = createOpenShellRunner({
 		executor: async (plan) => {
 			plans.push(plan);
-			return { status: "done", text: "ran without api", isError: false };
+			return { status: "done", text: "ran without api", isError: false, background: false };
 		},
 	});
 	const res = await runner.run({
@@ -364,7 +364,7 @@ test("v1 role still runs through pi-background while v2 role runs through OpenSh
 			openshellPlans.push(plan);
 			await new Promise((r) => setTimeout(r, 30));
 			active--;
-			return { status: "done", text: "ok-v2", isError: false };
+			return { status: "done", text: "ok-v2", isError: false, background: false };
 		},
 	});
 	(globalThis as any)[Symbol.for("pi-role-runner.v1")] = hostRunner;
@@ -558,10 +558,18 @@ test("openshell-runner: emits middlewares + npm egress, loads packages, and rout
 		model: "google-ai-ultra/gemini-4-neon",
 		executor: async (plan) => {
 			plans.push(plan);
-			return { status: "done", text: "ok", isError: false };
+			return { status: "done", text: "ok", isError: false, background: false };
 		},
 	});
-	await ultraRunner.run({ project: "labrat", role: "infra/infra-proposer", msg: "check", cwd: project.path });
+	await ultraRunner.run({
+		project: "labrat",
+		role: "infra/infra-proposer",
+		msg: "check",
+		name: "infra-proposer: check",
+		cwd: project.path,
+		session: "s-ultra",
+		background: false,
+	});
 	assert.equal(plans[0].provider, "google-ai-ultra");
 	assert.equal(plans[0].model, "gemini-4-neon");
 	assert.equal(plans[0].modelProvider, "pi-web-google-ai-ultra");
@@ -580,17 +588,25 @@ test("openshell-runner: emits middlewares + npm egress, loads packages, and rout
 		model: "antigravity/gemini-4-neon",
 		executor: async (plan) => {
 			plans.push(plan);
-			return { status: "done", text: "ok", isError: false };
+			return { status: "done", text: "ok", isError: false, background: false };
 		},
 	});
-	await agyRunner.run({ project: "labrat", role: "infra/infra-proposer", msg: "check", cwd: project.path });
+	await agyRunner.run({
+		project: "labrat",
+		role: "infra/infra-proposer",
+		msg: "check",
+		name: "infra-proposer: check",
+		cwd: project.path,
+		session: "s-agy",
+		background: false,
+	});
 	assert.equal(plans[1].provider, "antigravity");
 	assert.equal(plans[1].model, "gemini-4-neon");
 	assert.equal(plans[1].modelProvider, "");
 	assert.deepEqual(plans[1].providers, ["agy-google"]);
 });
 
-test("v2 grants: authority permissions parse and hash deterministically in catalog, and roles are forbidden from pinning them", (t) => {
+test("v2 grants: composable authority permissions parse, hash deterministically, compose cleanly, and forbid role pins", (t) => {
 	const { root, agentsDir, permsDir } = setupEnv(t);
 	const project = makeProjectWithRoles(root, {
 		"castaway-operator": { description: "reads castaway", wants: ["castaway-api-read"] },
@@ -598,44 +614,59 @@ test("v2 grants: authority permissions parse and hash deterministically in catal
 
 	const delegateYaml = [
 		"name: authority-delegate",
-		"description: Act as Bryan's delegate for routine low-risk approvals",
+		"description: Act as Bryan's delegate for routine low-risk decisions and non-deploy merges",
 		"authority:",
-		"  level: delegate",
+		"  actions:",
+		"    - assign_work",
+		"    - approve_merge",
+		"    - approve_decision",
+		"    - ASSIGN_WORK",
 		"  targets:",
 		'    - "tau/pi:*"',
 		'    - "mac/pi:*"',
 		'    - "MAC/pi:*"',
-		'  note: "Authorized delegate for routine, low-risk approvals."',
+		'  note: "Routine low-risk work within Bryan\'s intent."',
 	].join("\n");
-	const instructYaml = [
-		"name: bunker-director-instruct",
+	const bunkerYaml = [
+		"name: bunker-director-swarm",
 		"authority:",
-		"  level: instruct",
+		"  actions:",
+		"    - assign_work",
+		"    - approve_decision",
+		"    - approve_merge",
+		"    - approve_publish",
 		"  targets:",
-		'    - "mac/pi:swarm"',
-		'  note: "Direct work instructions for Bunker tasks."',
+		'    - "mac/pi:bunker-swarm"',
+		"  repos:",
+		'    - "Bry-Guy/Bunker"',
+		'    - "bry-guy/bunker"',
 	].join("\n");
 
 	writeFileSync(join(permsDir, "authority-delegate.yaml"), `${delegateYaml}\n`);
-	writeFileSync(join(permsDir, "bunker-director-instruct.yaml"), `${instructYaml}\n`);
+	writeFileSync(join(permsDir, "bunker-director-swarm.yaml"), `${bunkerYaml}\n`);
 	writeFileSync(join(permsDir, "castaway-api-read.yaml"), "name: castaway-api-read\nprovider: castaway-api\n");
 
 	const catalog = loadPermissions(permsDir);
 	const del = catalog.get("authority-delegate")!;
 	assert.deepEqual(del.authority, {
-		level: "delegate",
+		actions: ["approve_decision", "approve_merge", "assign_work"],
 		targets: ["mac/pi:*", "tau/pi:*"],
-		note: "Authorized delegate for routine, low-risk approvals.",
+		note: "Routine low-risk work within Bryan's intent.",
 	});
-	const ins = catalog.get("bunker-director-instruct")!;
-	assert.deepEqual(ins.authority, {
-		level: "instruct",
-		targets: ["mac/pi:swarm"],
-		note: "Direct work instructions for Bunker tasks.",
+	const bunker = catalog.get("bunker-director-swarm")!;
+	assert.deepEqual(bunker.authority, {
+		actions: ["approve_decision", "approve_merge", "approve_publish", "assign_work"],
+		targets: ["mac/pi:bunker-swarm"],
+		repos: ["bry-guy/bunker"],
 	});
+	assert.equal("note" in bunker.authority!, false);
 	assert.notEqual(
 		permissionDigest(del),
 		permissionDigest({ ...del, authority: { ...del.authority!, note: "Changed note." } }),
+	);
+	assert.notEqual(
+		permissionDigest(bunker),
+		permissionDigest({ ...bunker, authority: { ...bunker.authority!, repos: ["bry-guy/other"] } }),
 	);
 
 	writeGrants(agentsDir, {
@@ -653,14 +684,38 @@ test("v2 grants: authority permissions parse and hash deterministically in catal
 	);
 
 	for (const bad of [
-		{ name: "bad-level", authority: { level: "admin", targets: ["mac/pi:*"], note: "ok" } },
-		{ name: "bad-cc", authority: { level: "instruct", targets: ["mac/cc:*"], note: "ok" } },
-		{ name: "bad-worker", authority: { level: "instruct", targets: ["worker:labrat"], note: "ok" } },
-		{ name: "bad-glob", authority: { level: "instruct", targets: ["mac/pi:swarm*"], note: "ok" } },
-		{ name: "bad-empty-targets", authority: { level: "instruct", targets: [], note: "ok" } },
-		{ name: "bad-note-multiline", authority: { level: "instruct", targets: ["mac/pi:swarm"], note: "line1\nline2" } },
-		{ name: "bad-note-empty", authority: { level: "instruct", targets: ["mac/pi:swarm"], note: "   " } },
+		{ name: "legacy-level", authority: { level: "delegate", targets: ["mac/pi:*"], note: "ok" } },
+		{ name: "bad-deploy", authority: { actions: ["approve_deploy"], targets: ["mac/pi:*"], repos: ["bry-guy/bunker"] } },
+		{ name: "bad-admin", authority: { actions: ["admin"], targets: ["mac/pi:*"] } },
+		{ name: "empty-actions", authority: { actions: [], targets: ["mac/pi:*"] } },
+		{ name: "publish-unscoped", authority: { actions: ["approve_publish"], targets: ["mac/pi:bunker-swarm"] } },
+		{ name: "empty-repos", authority: { actions: ["assign_work"], targets: ["mac/pi:bunker-swarm"], repos: [] } },
+		{ name: "bad-repo-glob", authority: { actions: ["approve_publish"], targets: ["mac/pi:bunker-swarm"], repos: ["bry-guy/*"] } },
+		{
+			name: "too-many-repos",
+			authority: {
+				actions: ["approve_publish"],
+				targets: ["mac/pi:bunker-swarm"],
+				repos: Array.from({ length: 9 }, (_, i) => `bry-guy/repo-${i}`),
+			},
+		},
+		{ name: "bad-cc", authority: { actions: ["assign_work"], targets: ["mac/cc:*"] } },
+		{ name: "bad-worker", authority: { actions: ["assign_work"], targets: ["worker:labrat"] } },
+		{ name: "bad-glob", authority: { actions: ["assign_work"], targets: ["mac/pi:swarm*"] } },
+		{ name: "bad-empty-targets", authority: { actions: ["assign_work"], targets: [] } },
+		{ name: "bad-note-multiline", authority: { actions: ["assign_work"], targets: ["mac/pi:bunker-swarm"], note: "line1\nline2" } },
+		{ name: "bad-note-c1", authority: { actions: ["assign_work"], targets: ["mac/pi:bunker-swarm"], note: "ok\u0085bad" } },
+		{ name: "bad-note-empty", authority: { actions: ["assign_work"], targets: ["mac/pi:bunker-swarm"], note: "   " } },
+		{ name: "bad-note-long", authority: { actions: ["assign_work"], targets: ["mac/pi:bunker-swarm"], note: "a".repeat(241) } },
+		{
+			name: "bad-meta-overflow",
+			authority: {
+				actions: ["approve_decision", "approve_merge", "approve_publish", "assign_work"],
+				targets: ["mac/pi:bunker-swarm"],
+				repos: Array.from({ length: 8 }, (_, i) => `bry-guy/${"r".repeat(60)}-${i}`),
+			},
+		},
 	]) {
-		assert.throws(() => normalizePermission(bad, bad.name));
+		assert.throws(() => normalizePermission(bad, bad.name), `expected ${bad.name} to fail`);
 	}
 });
